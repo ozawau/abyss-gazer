@@ -12,6 +12,7 @@ import {
 import { addDays, completedFocusCountOnDay, dayKey, startOfLocalDay } from "../lib/calendar";
 import { habitScheduledOn } from "../lib/checkinSchedule";
 import { descendantIds } from "../lib/taskTree";
+import { useLocalToday } from "../lib/useLocalToday";
 
 type RangeKey = "7d" | "30d" | "90d" | "all";
 
@@ -156,7 +157,7 @@ export function StatisticsView({ tasks, systemSettings, dataEpoch }: StatisticsV
   const [checkins, setCheckins] = useState<Set<string>>(new Set());
   const [barTooltip, setBarTooltip] = useState<BarTooltip | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const today = useMemo(() => startOfLocalDay(new Date()), []);
+  const today = useLocalToday();
   const start = useMemo(() => rangeStart(range, today, tasks), [range, today, tasks]);
   const end = useMemo(() => addDays(today, 1), [today]);
   const startMs = start.getTime();
