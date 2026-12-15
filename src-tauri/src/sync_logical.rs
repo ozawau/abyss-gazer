@@ -375,6 +375,27 @@ fn local_task_extensions(
     .map_err(|e| e.to_string())
 }
 
+/// Keep a soft-deleted task row. `deleted: true` plus a payload must not purge it.
+fn apply_soft_deleted_task(conn: &Connection, env: &SyncEnvelope<SyncTask>) -> Result<(), String> {
+    let Some(data) = env.data.clone() else {
+        return Ok(());
+    };
+    let mut data = data;
+    if !matches!(data.deleted_at, FieldUpdate::Set(Some(_))) {
+        let stamp = env.updated_at.max(data.updated_at).max(1);
+        data.deleted_at = FieldUpdate::Set(Some(stamp));
+    }
+    apply_task(
+        conn,
+        &SyncEnvelope {
+            v: env.v,
+            updated_at: env.updated_at,
+            deleted: false,
+            data: Some(data),
+        },
+    )
+}
+
 fn apply_task(conn: &Connection, env: &SyncEnvelope<SyncTask>) -> Result<(), String> {
     if env.deleted {
         if let Some(t) = env.data.as_ref() {
@@ -487,17 +508,24 @@ fn import_tasks(conn: &Connection, root: &Path) -> Result<(), String> {
         let env: SyncEnvelope<SyncTask> =
             read_json(&path)?.ok_or_else(|| format!("empty task sync file {}", path.display()))?;
         if env.deleted {
-            let id = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            let updated_at = if env.updated_at > 0 {
-                env.updated_at
+            if env.data.is_some() {
+                // Soft-delete. Older phone sync only understands `deleted: true`
+                // and drops the row, which stops a removed template from spawning.
+                // Clients that know `deleted_at` keep the row in the deleted list.
+                apply_soft_deleted_task(conn, &env)?;
             } else {
-                now_ms()
-            };
-            apply_task_delete(conn, &id, updated_at)?;
+                let id = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let updated_at = if env.updated_at > 0 {
+                    env.updated_at
+                } else {
+                    now_ms()
+                };
+                apply_task_delete(conn, &id, updated_at)?;
+            }
             continue;
         }
         apply_task(conn, &env)?;
@@ -547,6 +575,8 @@ fn export_tasks(conn: &Connection, root: &Path) -> Result<(), String> {
         let env = SyncEnvelope {
             v: SYNC_FORMAT_VERSION,
             updated_at: task.updated_at,
+            // Soft-deleted rows stay in the file with `deletedAt` set. The envelope
+            // flag stays false: an older desktop treats `deleted: true` as a hard delete.
             deleted: false,
             data: Some(task.clone()),
         };
@@ -1340,6 +1370,7 @@ mod tests {
                 recurrence_source_id: FieldUpdate::Absent,
                 recurrence_occurrence: FieldUpdate::Absent,
                 checkin_weekdays: FieldUpdate::Absent,
+                deleted_at: FieldUpdate::Absent,
             }),
         };
         write_json(&dir.join("sync/tasks/t1.json"), &task).unwrap();
@@ -1389,6 +1420,67 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM pomodoro_sessions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn soft_deleted_template_exports_as_deleted_and_stays_restorable() {
+        let dir = std::env::temp_dir().join(format!(
+            "abyss-sync-soft-delete-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = open_db(&dir.join("abyss.db")).expect("open");
+        let recurrence = r#"{"kind":"weekly","since":"2026-10-08","weekday":4}"#;
+        conn.execute(
+            "INSERT INTO tasks (id, title, notes, status, priority, sort_order, created_at, updated_at, recurrence, deleted_at)
+             VALUES ('tmpl', '填写周报', '', 'todo', 'high', 0, 100, 300, ?1, 250)",
+            [recurrence],
+        )
+        .unwrap();
+        export_logical(&conn, &dir).expect("export");
+        let raw = std::fs::read_to_string(dir.join("sync/tasks/tmpl.json")).unwrap();
+        assert!(raw.contains("\"deleted\":false"), "{raw}");
+        assert!(raw.contains("\"deletedAt\":250"), "{raw}");
+        assert!(raw.contains("weekly"), "{raw}");
+
+        let other = dir.join("other.db");
+        let conn2 = open_db(&other).expect("open");
+        import_logical(&conn2, &dir).expect("import");
+        let deleted_at: Option<i64> = conn2
+            .query_row("SELECT deleted_at FROM tasks WHERE id = 'tmpl'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(deleted_at, Some(250));
+        let kept: Option<String> = conn2
+            .query_row("SELECT recurrence FROM tasks WHERE id = 'tmpl'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept.as_deref(), Some(recurrence));
+
+        let soft = raw.replace("\"deleted\":false", "\"deleted\":true");
+        std::fs::write(dir.join("sync/tasks/tmpl.json"), soft.replace("\"updated_at\":300", "\"updated_at\":350")).unwrap();
+        import_logical(&conn2, &dir).expect("soft delete payload");
+        let still: Option<i64> = conn2
+            .query_row("SELECT deleted_at FROM tasks WHERE id = 'tmpl'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(still, Some(250));
+
+        std::fs::write(
+            dir.join("sync/tasks/tmpl.json"),
+            r#"{"v":1,"updated_at":400,"deleted":true,"data":null}"#,
+        )
+        .unwrap();
+        import_logical(&conn2, &dir).expect("purge");
+        let gone: i64 = conn2
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE id = 'tmpl'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(gone, 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

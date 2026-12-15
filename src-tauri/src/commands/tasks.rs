@@ -1203,6 +1203,17 @@ mod tests {
             .expect("delete instance");
         record_tombstone(&conn, "task", &first.id).expect("tombstone");
         assert!(spawn_recurring_task(&conn, "tpl", "2026-10-12", 1).expect("blocked").is_none());
+
+        conn.execute(
+            "UPDATE tasks SET deleted_at = 50, updated_at = 50 WHERE id = 'tpl'",
+            [],
+        )
+        .expect("delete template");
+        assert!(
+            spawn_recurring_task(&conn, "tpl", "2026-10-19", 1)
+                .expect("deleted template")
+                .is_none()
+        );
         let after: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM tasks WHERE recurrence_source_id = 'tpl'",
