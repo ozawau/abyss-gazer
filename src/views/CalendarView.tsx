@@ -64,6 +64,7 @@ import { formatPomodoroAmount } from "../lib/pomodoroTimer";
 import { calendarPlansOnDay } from "../lib/taskRecurrence";
 import { formatTaskLineage, leafTasks } from "../lib/taskTree";
 import { useFollowLocalToday, useLocalToday } from "../lib/useLocalToday";
+import { PlayIcon } from "../components/Icons";
 import { isAndroidDevice, useNarrowViewport } from "../lib/viewport";
 
 interface CalendarViewProps {
@@ -1400,7 +1401,7 @@ function DayTaskSection({
                   title={t("common.startPomodoro")}
                   onClick={() => onStartPomodoro(task.id)}
                 >
-                  ▶
+                  <PlayIcon />
                 </button>
               )}
             </li>

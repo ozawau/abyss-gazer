@@ -64,6 +64,7 @@ import {
   recurrenceLabel,
 } from "../lib/taskRecurrence";
 import { useLocalToday } from "../lib/useLocalToday";
+import { ChevronDownIcon, GripIcon, PlayIcon } from "../components/Icons";
 import { isAndroidDevice } from "../lib/viewport";
 import {
   applyAncestorFields,
@@ -1182,7 +1183,7 @@ export function TasksView({
                         toggleCollapsed(task.id);
                       }}
                     >
-                      {collapsed ? "▶" : "▼"}
+                      <ChevronDownIcon />
                     </button>
                   ) : (
                     <span className="task-toggle-spacer" aria-hidden />
@@ -1199,7 +1200,7 @@ export function TasksView({
                       aria-label={t("tasks.dragLabel", { title: task.title })}
                       disabled={busy}
                     >
-                      ⋮⋮
+                      <GripIcon />
                     </button>
                   )}
                   <button
@@ -1222,7 +1223,7 @@ export function TasksView({
                       onStartPomodoro(task.id);
                     }}
                   >
-                    ▶
+                    <PlayIcon />
                   </button>
                   <div className="task-main">
                     <span className="task-title-btn">{task.title}</span>
@@ -1496,7 +1497,7 @@ export function TasksView({
           }}
         >
           <span className="drag-handle" aria-hidden>
-            ⋮⋮
+            <GripIcon />
           </span>
           <span className="drag-ghost-title">{drag.title}</span>
           {draggingTask && (

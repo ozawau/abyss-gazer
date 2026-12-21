@@ -3,6 +3,7 @@ import { APP_VERSION } from "../lib/changelog";
 import { requestManualSync, subscribeSyncActivity } from "../lib/dataSync";
 import type { MessageKey } from "../lib/i18n";
 import type { NavItem, ViewId } from "../lib/nav";
+import { ChevronLeftIcon, ChevronRightIcon } from "./Icons";
 import { useI18n } from "./LocaleProvider";
 
 const NAV_LABEL: Record<ViewId, MessageKey> = {
@@ -394,7 +395,7 @@ export function Sidebar({
                     onToggleSubNav(item.id);
                   }}
                 >
-                  {open ? "‹" : "›"}
+                  {open ? <ChevronLeftIcon /> : <ChevronRightIcon />}
                 </button>
               )}
             </div>

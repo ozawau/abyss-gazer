@@ -52,6 +52,7 @@ import {
   type GanttRange,
   type GanttScale,
 } from "../lib/gantt";
+import { PlayIcon } from "../components/Icons";
 import { formatTaskLineage, taskById } from "../lib/taskTree";
 
 interface GanttViewProps {
@@ -690,7 +691,7 @@ function GanttWeekGroup({
             aria-label={t("tasks.focusTask", { title: task.title })}
             onClick={() => onStartPomodoro(task.id)}
           >
-            ▶
+            <PlayIcon />
           </button>
         </div>
       ))}
@@ -854,7 +855,7 @@ function GanttParentRowView({
             title={t("common.startPomodoro")}
             onClick={() => onStartPomodoro(parent.id)}
           >
-            ▶
+            <PlayIcon />
           </button>
         )}
       </div>

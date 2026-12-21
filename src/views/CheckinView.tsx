@@ -54,6 +54,7 @@ import {
   isCheckinRootTask,
   resolveCheckinCategoryId,
 } from "../lib/taskCategories";
+import { CheckIcon, CrossIcon } from "../components/Icons";
 import { useFollowLocalToday, useLocalToday } from "../lib/useLocalToday";
 
 interface CheckinViewProps {
@@ -984,7 +985,9 @@ function HabitMark({
         onClick();
       }}
     >
-      <span aria-hidden>{checked ? "✓" : "✗"}</span>
+      <span className="habit-mark-glyph" aria-hidden>
+        {checked ? <CheckIcon /> : <CrossIcon />}
+      </span>
       {(hasNote || hasChecked) && <HabitNoteIndicator />}
     </HabitNoteButton>
   );
@@ -1124,7 +1127,7 @@ function MonthCheckins({
                             className={`habit-glyph${on ? " is-checked" : " is-missed"}`}
                             aria-hidden
                           >
-                            {on ? "✓" : "✗"}
+                            {on ? <CheckIcon /> : <CrossIcon />}
                           </span>
                         </HabitNoteButton>
                       </li>

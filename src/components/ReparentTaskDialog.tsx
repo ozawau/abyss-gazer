@@ -7,6 +7,7 @@ import {
   taskById,
   type TaskNode,
 } from "../lib/taskTree";
+import { ChevronDownIcon } from "./Icons";
 import { useI18n } from "./LocaleProvider";
 
 const PRIORITY_ORDER = ["high", "medium", "low"] as const;
@@ -243,7 +244,7 @@ export function ReparentTaskDialog({
                             }
                             onClick={() => toggleCollapsed(node.task.id)}
                           >
-                            {collapsed ? "▶" : "▼"}
+                            <ChevronDownIcon />
                           </button>
                         ) : (
                           <span className="reparent-task-toggle-spacer" aria-hidden />

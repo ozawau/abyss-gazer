@@ -26,6 +26,7 @@ import {
   formatTaskLineage,
   taskById,
 } from "../lib/taskTree";
+import { ChevronUpDownIcon } from "../components/Icons";
 import { isAndroidDevice } from "../lib/viewport";
 import { isInTemplateTree } from "../lib/taskRecurrence";
 
@@ -776,7 +777,7 @@ function ParentTaskPicker({
       >
         <span>{selected ? formatTaskLineage(selected, tasksById) : t("completed.parentAll")}</span>
         <span className="completed-parent-caret" aria-hidden>
-          ▾
+          <ChevronUpDownIcon />
         </span>
       </button>
       {open &&

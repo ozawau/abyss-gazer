@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Category } from "../lib/api";
 import { useDismissOnAndroidBack } from "../lib/androidBack";
+import { ChevronUpDownIcon } from "./Icons";
 import { useI18n } from "./LocaleProvider";
 
 interface CategoryPickerProps {
@@ -64,7 +65,7 @@ export function CategoryPicker({
           <span className="category-picker-label is-muted">{t("category.none")}</span>
         )}
         <span className="category-picker-caret" aria-hidden>
-          ▾
+          <ChevronUpDownIcon />
         </span>
       </button>
 

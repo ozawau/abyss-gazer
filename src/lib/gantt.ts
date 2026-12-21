@@ -26,13 +26,26 @@ function hashTaskId(taskId: string): number {
   return hash >>> 0;
 }
 
+/** Harmonious mid-tone palette that keeps white bar labels readable. */
+const GANTT_PALETTE = [
+  "#3d63dd",
+  "#e5533d",
+  "#2b9a66",
+  "#8e4ec6",
+  "#0e94b8",
+  "#d6409f",
+  "#e08a1a",
+  "#12a594",
+  "#c2416b",
+  "#ad7f58",
+  "#5b5bd6",
+  "#6b8e23",
+] as const;
+
 /** Stable, visually distinct color for a Gantt task. */
 export function ganttTaskColor(taskId: string): string {
   const hash = hashTaskId(taskId);
-  const hue = Math.round((hash * 137.508) % 360);
-  const sat = 54 + (hash % 22);
-  const light = 40 + ((hash >>> 9) % 12);
-  return `hsl(${hue} ${sat}% ${light}%)`;
+  return GANTT_PALETTE[hash % GANTT_PALETTE.length]!;
 }
 
 export interface GanttColumn {

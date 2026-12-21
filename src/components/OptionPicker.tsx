@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { useDismissOnAndroidBack } from "../lib/androidBack";
+import { ChevronUpDownIcon } from "./Icons";
 import { useI18n } from "./LocaleProvider";
 
 type OptionPickerBase<T extends string> = {
@@ -114,7 +115,7 @@ export function OptionPicker<T extends string>(props: OptionPickerProps<T>) {
       >
         <span className="category-picker-label">{summary}</span>
         <span className="category-picker-caret" aria-hidden>
-          ▾
+          <ChevronUpDownIcon />
         </span>
       </button>
       {open &&
