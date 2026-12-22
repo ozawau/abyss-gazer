@@ -53,8 +53,12 @@ export interface PomodoroSession {
   started_at: number;
   ended_at: number;
   completed: boolean;
+  /** Pomodoros this task earned from the session. */
   credit?: number;
+  /** Part of the real pomodoro count; several tasks can share one pomodoro. */
+  share?: number;
 }
+
 
 export function listTasks(): Promise<Task[]> {
   return invoke("list_tasks");
@@ -242,6 +246,7 @@ export function recordPomodoroSession(input: {
   ended_at: number;
   completed: boolean;
   credit?: number;
+  share?: number;
 }): Promise<PomodoroSession> {
   return afterLocalMutation(invoke("record_pomodoro_session", { input }));
 }
@@ -265,7 +270,10 @@ export function countFocusSessionsSince(
 
 export interface FocusCountRow {
   task_id: string;
+  /** Pomodoros the task earned. */
   count: number;
+  /** The task's part of the real pomodoro count. */
+  share: number;
 }
 
 export function listFocusCountsSince(sinceMs: number): Promise<FocusCountRow[]> {
@@ -300,6 +308,7 @@ export function listPomodoroSessionsInRange(
   });
 }
 
+/** Real pomodoros since `sinceMs`; a pomodoro shared by several tasks counts once. */
 export function countFocusSessionsTotalSince(sinceMs: number): Promise<number> {
   return invoke("count_focus_sessions_total_since", { sinceMs });
 }

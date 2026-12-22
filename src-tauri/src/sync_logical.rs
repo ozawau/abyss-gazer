@@ -114,6 +114,10 @@ pub struct SyncPomodoroSession {
     pub ended_at: i64,
     pub completed: bool,
     pub credit: f64,
+    /// Part of the real pomodoro count when several tasks shared it. Absent in
+    /// files from older versions, which means the same as `credit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -740,11 +744,12 @@ fn import_pomodoro_sessions(conn: &Connection, root: &Path) -> Result<(), String
             continue;
         }
         conn.execute(
-            "INSERT INTO pomodoro_sessions (id, task_id, kind, planned_seconds, started_at, ended_at, completed, credit)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+            "INSERT INTO pomodoro_sessions (id, task_id, kind, planned_seconds, started_at, ended_at, completed, credit, share)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
              ON CONFLICT(id) DO UPDATE SET task_id=excluded.task_id, kind=excluded.kind,
              planned_seconds=excluded.planned_seconds, started_at=excluded.started_at,
-             ended_at=excluded.ended_at, completed=excluded.completed, credit=excluded.credit",
+             ended_at=excluded.ended_at, completed=excluded.completed, credit=excluded.credit,
+             share=excluded.share",
             rusqlite::params![
                 s.id,
                 s.task_id,
@@ -754,6 +759,7 @@ fn import_pomodoro_sessions(conn: &Connection, root: &Path) -> Result<(), String
                 s.ended_at,
                 if s.completed { 1 } else { 0 },
                 s.credit,
+                s.share,
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -768,7 +774,7 @@ fn export_pomodoro_sessions(conn: &Connection, root: &Path) -> Result<(), String
     let mut keep = std::collections::HashSet::new();
     let mut stmt = conn
         .prepare(
-            "SELECT id, task_id, kind, planned_seconds, started_at, ended_at, completed, credit
+            "SELECT id, task_id, kind, planned_seconds, started_at, ended_at, completed, credit, share
              FROM pomodoro_sessions",
         )
         .map_err(|e| e.to_string())?;
@@ -783,6 +789,7 @@ fn export_pomodoro_sessions(conn: &Connection, root: &Path) -> Result<(), String
                 ended_at: row.get(5)?,
                 completed: row.get::<_, i64>(6)? != 0,
                 credit: row.get(7)?,
+                share: row.get(8)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -1408,6 +1415,7 @@ mod tests {
                 ended_at: 200,
                 completed: true,
                 credit: 1.0,
+                share: None,
             }),
         };
         write_json(
@@ -1421,6 +1429,45 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pomodoro_share_round_trips_and_older_files_still_import() {
+        let source_dir = std::env::temp_dir().join(format!(
+            "abyss-sync-share-src-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let source = open_db(&source_dir.join("abyss.db")).expect("open source");
+        source
+            .execute_batch(
+                "INSERT INTO tasks (id, title, notes, status, priority, sort_order, created_at, updated_at)
+                 VALUES ('t1', 'Task', '', 'todo', 'medium', 0, 1, 1);
+                 INSERT INTO pomodoro_sessions
+                   (id, task_id, kind, planned_seconds, started_at, ended_at, completed, credit, share)
+                 VALUES ('shared', 't1', 'focus', 1500, 100, 200, 1, 1.0, 0.5),
+                        ('legacy', 't1', 'focus', 1500, 300, 400, 1, 0.4, NULL);",
+            )
+            .unwrap();
+        export_logical(&source, &source_dir).expect("export");
+        let legacy_json =
+            std::fs::read_to_string(source_dir.join("sync/pomodoro_sessions/legacy.json")).unwrap();
+        assert!(!legacy_json.contains("share"), "{legacy_json}");
+
+        let target = open_db(&source_dir.join("copy.db")).expect("open target");
+        import_logical(&target, &source_dir).expect("import");
+        let shared: Option<f64> = target
+            .query_row("SELECT share FROM pomodoro_sessions WHERE id = 'shared'", [], |r| r.get(0))
+            .unwrap();
+        let legacy: Option<f64> = target
+            .query_row("SELECT share FROM pomodoro_sessions WHERE id = 'legacy'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(shared, Some(0.5));
+        assert_eq!(legacy, None);
+        let _ = std::fs::remove_dir_all(source_dir);
     }
 
     #[test]

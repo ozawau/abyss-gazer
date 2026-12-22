@@ -10,6 +10,8 @@ import {
   Task,
 } from "../lib/api";
 import { addDays, completedFocusCountOnDay, dayKey, startOfLocalDay } from "../lib/calendar";
+import { formatPomodoroAmount } from "../lib/pomodoroTimer";
+import { sessionShare } from "../lib/sessionShare";
 import { habitScheduledOn } from "../lib/checkinSchedule";
 import { descendantIds } from "../lib/taskTree";
 import { useLocalToday } from "../lib/useLocalToday";
@@ -244,8 +246,11 @@ export function StatisticsView({ tasks, systemSettings, dataEpoch }: StatisticsV
           minutes: 0,
           pomodoros: 0,
         };
-        row.minutes += (session.planned_seconds * (session.credit ?? 1)) / 60;
-        row.pomodoros += 1;
+        // A pomodoro shared by several tasks is split between them, so the
+        // day's bar adds up to the real time and pomodoros, not one per task.
+        const share = sessionShare(session);
+        row.minutes += (session.planned_seconds * share) / 60;
+        row.pomodoros += share;
         byCategory.set(id, row);
       }
       const focusByCategory = [...byCategory.values()].sort((a, b) => b.minutes - a.minutes || a.name.localeCompare(b.name));
@@ -269,7 +274,7 @@ export function StatisticsView({ tasks, systemSettings, dataEpoch }: StatisticsV
     const open = visibleTasks.filter((task) => task.status !== "done").length;
     const focusMinutes = visibleSessions
       .filter((session) => session.kind === "focus" && session.completed)
-      .reduce((sum, session) => sum + (session.planned_seconds * (session.credit ?? 1)) / 60, 0);
+      .reduce((sum, session) => sum + (session.planned_seconds * sessionShare(session)) / 60, 0);
     const habit = visibleTasks.filter((task) => !task.parent_id && task.category_id === systemSettings.checkinCategoryId);
     let applicable = 0;
     let checked = 0;
@@ -281,9 +286,9 @@ export function StatisticsView({ tasks, systemSettings, dataEpoch }: StatisticsV
         if (checkins.has(`${task.id}|${dayKey(cursor)}`) || autoCheckins.has(`${task.id}|${dayKey(cursor)}`)) checked += 1;
       }
     }
-    const focusPomodoros = visibleSessions.filter(
-      (session) => session.started_at >= startMs && session.started_at < endMs,
-    ).length;
+    const focusPomodoros = visibleSessions
+      .filter((session) => session.started_at >= startMs && session.started_at < endMs)
+      .reduce((sum, session) => sum + sessionShare(session), 0);
     return {
       created,
       completed,
@@ -368,11 +373,11 @@ export function StatisticsView({ tasks, systemSettings, dataEpoch }: StatisticsV
       key: point.key,
       label: point.label,
       title: t("statistics.focusPomodoros"),
-      value: String(point.focusPomodoros),
+      value: formatPomodoroAmount(point.focusPomodoros),
       secondary: `${t("statistics.focusMinutes")}: ${Math.round(point.focusMinutes)} ${t("statistics.minutes")}`,
       lines: point.focusByCategory.map(
         (segment) =>
-          `${segment.name}: ${Math.round(segment.minutes)} ${t("statistics.minutes")} · ${segment.pomodoros} ${t("statistics.focusPomodoros")}`,
+          `${segment.name}: ${Math.round(segment.minutes)} ${t("statistics.minutes")} · ${formatPomodoroAmount(segment.pomodoros)} ${t("statistics.focusPomodoros")}`,
       ),
     };
   }
@@ -486,7 +491,7 @@ export function StatisticsView({ tasks, systemSettings, dataEpoch }: StatisticsV
                       className="statistics-bar-hit statistics-stack-bar"
                       role="img"
                       tabIndex={0}
-                      aria-label={`${point.label} ${t("statistics.focusPomodoros")}: ${point.focusPomodoros}`}
+                      aria-label={`${point.label} ${t("statistics.focusPomodoros")}: ${formatPomodoroAmount(point.focusPomodoros)}`}
                       style={{ height: point.focusPomodoros > 0 ? barHeight : 0 }}
                       onPointerEnter={() => showBarTooltip(tip)}
                       onPointerLeave={hideBarTooltip}
@@ -534,7 +539,7 @@ export function StatisticsView({ tasks, systemSettings, dataEpoch }: StatisticsV
           <p className="statistics-chart-note">
             {t("statistics.focusSummary", {
               minutes: Math.round(summary.focusMinutes),
-              pomodoros: summary.focusPomodoros,
+              pomodoros: formatPomodoroAmount(summary.focusPomodoros),
               avgPomodoros: formatAverage(summary.avgPomodoros),
             })}
           </p>

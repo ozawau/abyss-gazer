@@ -24,6 +24,44 @@ export function childrenByParent(tasks: Task[]): Map<string | null, Task[]> {
   return map;
 }
 
+function priorityRank(task: Task): number {
+  if (task.priority === "high") return 0;
+  if (task.priority === "low") return 2;
+  return 1;
+}
+
+/**
+ * Where each task sits in the task list, counting from the top: priority
+ * groups first, then each tree in its saved order with subtasks under their
+ * parent. Lists that show a few of these tasks sort by it to match.
+ */
+export function taskListRank(tasks: Task[]): Map<string, number> {
+  const byId = taskById(tasks);
+  const byParent = childrenByParent(tasks);
+  const roots = tasks
+    .filter((task) => !task.parent_id || !byId.has(task.parent_id))
+    .sort(
+      (a, b) =>
+        priorityRank(a) - priorityRank(b) ||
+        a.sort_order - b.sort_order ||
+        a.created_at - b.created_at,
+    );
+  const rank = new Map<string, number>();
+  function visit(task: Task) {
+    if (rank.has(task.id)) return;
+    rank.set(task.id, rank.size);
+    for (const child of byParent.get(task.id) ?? []) visit(child);
+  }
+  for (const root of roots) visit(root);
+  return rank;
+}
+
+/** Sort tasks into task-list order (see {@link taskListRank}). */
+export function inTaskListOrder<T extends Task>(items: T[], rank: Map<string, number>): T[] {
+  const last = rank.size;
+  return [...items].sort((a, b) => (rank.get(a.id) ?? last) - (rank.get(b.id) ?? last));
+}
+
 export function childIdSet(tasks: Task[]): Set<string> {
   const parents = new Set<string>();
   for (const task of tasks) {

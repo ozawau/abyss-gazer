@@ -279,6 +279,12 @@ fn migrate_schema(conn: &Connection) -> SqliteResult<()> {
             [],
         )?;
     }
+    // Part of the real pomodoro count. A pomodoro shared by several tasks credits
+    // each task in full, while the shares of its rows add up to one. NULL (older
+    // rows and devices) means the row stood alone, so the share equals the credit.
+    if !cols.iter().any(|c| c == "share") {
+        conn.execute("ALTER TABLE pomodoro_sessions ADD COLUMN share REAL", [])?;
+    }
 
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS habit_checkin_items (

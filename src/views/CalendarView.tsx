@@ -26,6 +26,7 @@ import type { WeekStartsOn } from "../lib/api";
 import {
   addMonths,
   addYears,
+  assignSessionLanes,
   buildMonthGrid,
   buildWeekDays,
   calendarRangeMs,
@@ -617,7 +618,9 @@ export function CalendarView({
               {t("calendar.summary", {
                 scheduled: selectedDayScheduledOnly.length,
                 done: selectedDayCompleted.length,
-                pomodoros: selectedDaySessions.length,
+                pomodoros: formatPomodoroAmount(
+                  completedFocusCountOnDay(visibleSessions, selectedDay),
+                ),
               })}
             </p>
           </header>
@@ -1064,9 +1067,11 @@ function MonthGrid({
                   {pomodoroCount > 0 && (
                     <span
                       className="calendar-month-pomos"
-                      title={t("calendar.pomodorosDone", { count: pomodoroCount })}
+                      title={t("calendar.pomodorosDone", {
+                        count: formatPomodoroAmount(pomodoroCount),
+                      })}
                     >
-                      {pomodoroCount}
+                      {formatPomodoroAmount(pomodoroCount)}
                     </span>
                   )}
                   {statutory && (
@@ -1235,29 +1240,51 @@ function WeekGrid({
             {Array.from({ length: 24 }, (_, hour) => (
               <span key={hour} className="calendar-week-matrix-slot" />
             ))}
-            {focusSessionsOnDay(sessions, day).map((session) => {
-              const task = taskMap.get(session.task_id);
-              const clipped = clipSessionToDay(session, day);
-              if (!task || !clipped) return null;
-              const leftPct = (clipped.startMin / MINUTES_PER_DAY) * 100;
-              const widthPct =
-                ((clipped.endMin - clipped.startMin) / MINUTES_PER_DAY) * 100;
+            {(() => {
               const minWidthPct = androidLayout ? 1.2 : 0.35;
+              const blocks = focusSessionsOnDay(sessions, day).flatMap((session) => {
+                const task = taskMap.get(session.task_id);
+                const clipped = clipSessionToDay(session, day);
+                if (!task || !clipped) return [];
+                const leftPct = (clipped.startMin / MINUTES_PER_DAY) * 100;
+                const widthPct = Math.max(
+                  ((clipped.endMin - clipped.startMin) / MINUTES_PER_DAY) * 100,
+                  minWidthPct,
+                );
+                return [{ session, task, leftPct, widthPct }];
+              });
+              // Tasks that shared a pomodoro overlap in time: give each a lane.
+              const lanes = assignSessionLanes(
+                blocks.map((block) => ({
+                  id: block.session.id,
+                  start: block.leftPct,
+                  end: block.leftPct + block.widthPct,
+                })),
+              );
+              return blocks.map(({ session, task, leftPct, widthPct }) => {
               const color = categoryColor(task.category_id, categoryMap);
               const tip = `${formatTimeHm(session.started_at)}–${formatTimeHm(
                 sessionEffectiveEndMs(session),
               )} ${task.title}`;
+              const lane = lanes.get(session.id);
+              const stacked = lane != null && lane.lanes > 1;
               return (
                 <button
                   key={session.id}
                   type="button"
                   className={`calendar-week-color-block${
                     selectedTaskId === task.id ? " is-selected" : ""
-                  }`}
+                  }${stacked ? " has-lanes" : ""}`}
                   style={{
                     left: `${leftPct}%`,
-                    width: `${Math.max(widthPct, minWidthPct)}%`,
+                    width: `${widthPct}%`,
                     backgroundColor: color,
+                    ...(stacked
+                      ? {
+                          ["--lane" as string]: String(lane.lane),
+                          ["--lanes" as string]: String(lane.lanes),
+                        }
+                      : null),
                   }}
                   title={tip}
                   aria-label={tip}
@@ -1316,7 +1343,8 @@ function WeekGrid({
                   }
                 />
               );
-            })}
+              });
+            })()}
           </div>
         </Fragment>
       ))}

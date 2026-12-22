@@ -1,4 +1,12 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import { createPortal } from "react-dom";
 import { CreateSubtaskDialog } from "../components/CreateSubtaskDialog";
 import { TaskDetailDialog, type TaskDetailSave } from "../components/TaskDetailDialog";
@@ -33,6 +41,8 @@ import { isInTemplateTree } from "../lib/taskRecurrence";
 const PAGE_SIZE = 15;
 
 interface CompletedTasksViewProps {
+  /** Tabs to the other task lists, shown in the header. */
+  tabs?: ReactNode;
   tasks: Task[];
   /** Completed tasks, or the deleted-task archive. The layout matches either way. */
   list?: "completed" | "deleted";
@@ -59,6 +69,7 @@ function endOfDayMs(ymd: string): number | null {
 }
 
 export function CompletedTasksView({
+  tabs,
   tasks,
   list = "completed",
   onTasksChange,
@@ -312,9 +323,12 @@ export function CompletedTasksView({
 
   return (
     <div className="view completed-tasks-view">
-      <header className="view-header">
-        <h1>{list === "deleted" ? t("deleted.title") : t("completed.title")}</h1>
-        <p>{list === "deleted" ? t("deleted.hint") : t("completed.hint")}</p>
+      <header className="view-header tasks-header-row">
+        <div className="tasks-header-text">
+          <h1>{list === "deleted" ? t("deleted.title") : t("completed.title")}</h1>
+          <p>{list === "deleted" ? t("deleted.hint") : t("completed.hint")}</p>
+        </div>
+        {tabs}
       </header>
 
       <div className="completed-filters">

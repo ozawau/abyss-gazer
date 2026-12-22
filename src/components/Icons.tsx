@@ -63,6 +63,25 @@ export function PlayIcon(props: IconProps) {
   );
 }
 
+export function StopIcon(props: IconProps) {
+  return (
+    <svg {...iconProps(props)}>
+      <rect x="4.25" y="4.25" width="7.5" height="7.5" rx="1.6" fill="currentColor" />
+    </svg>
+  );
+}
+
+/** A ticked box over a list line: pick several items. */
+export function SelectManyIcon(props: IconProps) {
+  return (
+    <svg {...iconProps(props)}>
+      <rect x="2.25" y="2.25" width="7.5" height="7.5" rx="2" strokeWidth={1.5} {...stroke} />
+      <path d="M4.2 6.1 5.5 7.4 7.9 4.8" strokeWidth={1.5} {...stroke} />
+      <path d="M12.25 6h1.5M3 13.25h10.75" strokeWidth={1.5} {...stroke} />
+    </svg>
+  );
+}
+
 export function GripIcon(props: IconProps) {
   return (
     <svg {...iconProps({ viewBox: "0 0 10 16", ...props })}>

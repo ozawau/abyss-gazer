@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CreateSubtaskDialog } from "../components/CreateSubtaskDialog";
 import { TaskDetailDialog, type TaskDetailSave } from "../components/TaskDetailDialog";
 import { TaskHoverCard, useTaskHover } from "../components/TaskHoverCard";
@@ -24,6 +24,8 @@ import { isAndroidDevice } from "../lib/viewport";
 const PAGE_SIZE = 15;
 
 interface UpcomingTasksViewProps {
+  /** Tabs to the other task lists, shown in the header. */
+  tabs?: ReactNode;
   tasks: Task[];
   onTasksChange: (tasks: Task[]) => void;
   onOpenTemplate?: (templateId: string) => void;
@@ -48,6 +50,7 @@ function endOfDayMs(ymd: string): number | null {
 }
 
 export function UpcomingTasksView({
+  tabs,
   tasks,
   onTasksChange,
   onOpenTemplate,
@@ -245,9 +248,12 @@ export function UpcomingTasksView({
 
   return (
     <div className="view completed-tasks-view">
-      <header className="view-header">
-        <h1>{t("upcoming.title")}</h1>
-        <p>{t("upcoming.hint")}</p>
+      <header className="view-header tasks-header-row">
+        <div className="tasks-header-text">
+          <h1>{t("upcoming.title")}</h1>
+          <p>{t("upcoming.hint")}</p>
+        </div>
+        {tabs}
       </header>
 
       <div className="completed-filters">

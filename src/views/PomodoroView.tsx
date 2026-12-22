@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  countFocusSessionsSince,
   countFocusSessionsTotalSince,
   DEFAULT_POMODORO_SETTINGS,
+  isTaskDeleted,
+  listFocusCountsSince,
   PomodoroSettings,
   listTasks,
   recordPomodoroSession,
@@ -13,12 +14,22 @@ import {
   updateTask,
 } from "../lib/api";
 import { FullscreenIcon } from "../components/FullscreenIcon";
+import { StopIcon } from "../components/Icons";
 import { useI18n } from "../components/LocaleProvider";
 import { playPomodoroEndChime } from "../lib/pomodoroChime";
 import { vibratePomodoroEnd } from "../lib/pomodoroVibrate";
 import { dayKey } from "../lib/calendar";
 import { useLocalToday } from "../lib/useLocalToday";
-import { formatTaskLineage, taskById } from "../lib/taskTree";
+import { formatTaskLineage, inTaskListOrder, taskById, taskListRank } from "../lib/taskTree";
+import {
+  dropFromLedger,
+  emptyLedger,
+  joinLedger,
+  leaveLedger,
+  settleLedger,
+  type FocusLedger,
+  type LedgerCredit,
+} from "../lib/pomodoroLedger";
 import {
   formatPomodoroAmount,
   formatPomodoroClock,
@@ -28,12 +39,25 @@ import {
   type PomodoroTick,
 } from "../lib/pomodoroTimer";
 
+/** ▶ on a task, or several tasks picked together: focus on them now. Each request bumps the token. */
+export interface PomodoroPlayRequest {
+  token: number;
+  taskIds: string[];
+}
+
 interface PomodoroViewProps {
   tasks: Task[];
-  selectedTask: Task | null;
+  /** Tasks in the pomodoro, in the order they joined. */
+  focusTaskIds: string[];
+  /** The pomodoro changed its tasks (joined, stopped, completed or deleted). */
+  onFocusTaskIdsChange: (ids: string[]) => void;
+  /**
+   * The selected task. While the timer is idle with no tasks, Start offers to
+   * focus on it; it joins only when Start is pressed.
+   */
+  candidateTaskId?: string | null;
   settings: PomodoroSettings;
-  /** Increment to engage: switch task already applied; continue focus or start new. */
-  playToken?: number;
+  playRequest?: PomodoroPlayRequest | null;
   onSessionsChanged?: () => void;
   fullscreen?: boolean;
   onToggleFullscreen?: () => void;
@@ -56,10 +80,6 @@ function plannedFor(phase: TimerPhase, settings: PomodoroSettings): number {
   return Math.max(1, settings.shortBreakMinutes) * 60;
 }
 
-function toSessionKind(phase: TimerPhase): SessionKind {
-  return phase === "focus" ? "focus" : "break";
-}
-
 function isBreakPhase(phase: TimerPhase): boolean {
   return phase === "break" || phase === "long_break";
 }
@@ -68,17 +88,17 @@ function secondsUntil(endsAt: number, now = Date.now()): number {
   return Math.max(0, Math.ceil((endsAt - now) / 1000));
 }
 
-function taskIdFromBoundKey(key: string | null): string | null {
-  if (!key) return null;
-  const sep = key.lastIndexOf(":");
-  return sep > 0 ? key.slice(0, sep) : null;
+function sameIds(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((id, index) => id === b[index]);
 }
 
 export function PomodoroView({
   tasks,
-  selectedTask,
+  focusTaskIds,
+  onFocusTaskIdsChange,
+  candidateTaskId = null,
   settings,
-  playToken = 0,
+  playRequest = null,
   onSessionsChanged,
   fullscreen = false,
   onToggleFullscreen,
@@ -96,84 +116,120 @@ export function PomodoroView({
   const [remaining, setRemaining] = useState(
     () => plannedFor("focus", DEFAULT_POMODORO_SETTINGS),
   );
-  const [todayCount, setTodayCount] = useState(0);
+  const [todayByTask, setTodayByTask] = useState<ReadonlyMap<string, number>>(new Map());
   const [todayTotal, setTodayTotal] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const [togglingDone, setTogglingDone] = useState(false);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
 
   const phaseRef = useRef(phase);
   const statusRef = useRef(status);
   const remainingRef = useRef(remaining);
-  const startedAtRef = useRef<number | null>(null);
+  /** Start of the focus or break that is under way; null between segments. */
+  const segmentStartedAtRef = useRef<number | null>(null);
   const endsAtRef = useRef<number | null>(null);
   const plannedRef = useRef(plannedFor("focus", DEFAULT_POMODORO_SETTINGS));
   const finishingRef = useRef(false);
-  const selectedTaskRef = useRef(selectedTask);
-  const sessionTaskIdRef = useRef<string | null>(null);
-  const lastPlayTokenRef = useRef(0);
+  const lastPlayTokenRef = useRef(playRequest?.token ?? 0);
   const settingsRef = useRef(settings);
-  const boundTaskKeyRef = useRef<string | null>(
-    selectedTask ? `${selectedTask.id}:${selectedTask.status}` : null,
-  );
-  /** Tenths of the current focus pomodoro already written to a task. */
-  const creditedTenthsRef = useRef(0);
-  const sliceStartedAtRef = useRef<number | null>(null);
-  /** When the current task id was bound to the running segment (for credit ranges). */
-  const taskBoundAtRef = useRef<number | null>(null);
+  /** Who is focusing in the current focus pomodoro and what each has earned. */
+  const ledgerRef = useRef<FocusLedger>(emptyLedger());
+  /** Task a running break is recorded against. */
+  const breakTaskIdRef = useRef<string | null>(null);
+  const focusIdsRef = useRef(focusTaskIds);
+  /** Last seen status of each task in the pomodoro, to notice completions. */
+  const knownStatusRef = useRef(new Map<string, Task["status"]>());
   const taskByIdMap = useMemo(() => taskById(tasks), [tasks]);
-  const selectedTaskTitle = selectedTask
-    ? formatTaskLineage(selectedTask, taskByIdMap)
-    : null;
-  const lastTaskTitleRef = useRef<string | null>(selectedTaskTitle);
+  const taskByIdRef = useRef(taskByIdMap);
 
   phaseRef.current = phase;
   statusRef.current = status;
   remainingRef.current = remaining;
-  selectedTaskRef.current = selectedTask;
   settingsRef.current = settings;
-  if (selectedTaskTitle) lastTaskTitleRef.current = selectedTaskTitle;
+  focusIdsRef.current = focusTaskIds;
+  taskByIdRef.current = taskByIdMap;
 
-  function bindSessionTask(taskId: string, resetSlice = true) {
-    const changed = sessionTaskIdRef.current !== taskId;
-    sessionTaskIdRef.current = taskId;
+  const tasksRank = useMemo(() => taskListRank(tasks), [tasks]);
+  /** Shown in the same order as the task list, whatever order they joined in. */
+  const focusTasks = useMemo(
+    () =>
+      inTaskListOrder(
+        focusTaskIds
+          .map((id) => taskByIdMap.get(id))
+          .filter((task): task is Task => task != null && !isTaskDeleted(task)),
+        tasksRank,
+      ),
+    [focusTaskIds, taskByIdMap, tasksRank],
+  );
+  const focusKey = focusTasks.map((task) => task.id).join("|");
+  /** The selected task, offered while the timer is idle and has no tasks. */
+  const candidate = useMemo(() => {
+    if (status !== "idle" || focusTasks.length > 0 || !candidateTaskId) return null;
+    const task = taskByIdMap.get(candidateTaskId);
+    return task && !isTaskDeleted(task) && task.status !== "done" ? task : null;
+  }, [status, focusTasks.length, candidateTaskId, taskByIdMap]);
+  const candidateRef = useRef(candidate);
+  candidateRef.current = candidate;
+
+  function setFocusIds(next: string[]) {
+    if (sameIds(next, focusIdsRef.current)) return;
+    focusIdsRef.current = next;
+    onFocusTaskIdsChange(next);
+  }
+
+  function liveTaskIds(): string[] {
+    return focusIdsRef.current.filter((id) => {
+      const task = taskByIdRef.current.get(id);
+      return task != null && !isTaskDeleted(task);
+    });
+  }
+
+  function isFocusLive(): boolean {
+    return (
+      phaseRef.current === "focus" &&
+      segmentStartedAtRef.current != null &&
+      (statusRef.current === "running" || statusRef.current === "paused")
+    );
+  }
+
+  /** How far the current segment has run, from 0 to 1. */
+  function currentProgress(): number {
+    const planned = plannedRef.current;
+    if (planned <= 0) return 0;
+    let left = remainingRef.current;
+    if (statusRef.current === "running" && endsAtRef.current != null) {
+      left = Math.max(0, (endsAtRef.current - Date.now()) / 1000);
+    }
+    return Math.min(1, Math.max(0, (planned - left) / planned));
+  }
+
+  function beginSegment(segmentPhase: TimerPhase, ids: string[]) {
     const now = Date.now();
-    if (changed) {
-      taskBoundAtRef.current = now;
-      sliceStartedAtRef.current = now;
-    } else if (resetSlice) {
-      taskBoundAtRef.current = now;
-      sliceStartedAtRef.current = now;
+    segmentStartedAtRef.current = now;
+    if (segmentPhase === "focus") {
+      let ledger = emptyLedger();
+      for (const id of ids) ledger = joinLedger(ledger, id, 0, now);
+      ledgerRef.current = ledger;
+      breakTaskIdRef.current = null;
+    } else {
+      ledgerRef.current = emptyLedger();
+      breakTaskIdRef.current = ids[0] ?? null;
     }
   }
 
-  function clearSessionClock() {
-    startedAtRef.current = null;
-    sliceStartedAtRef.current = null;
-    sessionTaskIdRef.current = null;
-    taskBoundAtRef.current = null;
+  function clearSegment() {
+    segmentStartedAtRef.current = null;
+    ledgerRef.current = emptyLedger();
+    breakTaskIdRef.current = null;
   }
 
-  function sessionStartMs(taskId: string): number | null {
-    const task = taskByIdMap.get(taskId);
-    const slice = sliceStartedAtRef.current;
-    const bound = taskBoundAtRef.current;
-    const global = startedAtRef.current;
-    let start = slice ?? bound ?? global;
-    if (start == null) return null;
-    if (task && start < task.created_at) {
-      start = Math.max(task.created_at, bound ?? task.created_at);
-    }
-    return start;
+  function sessionStartMs(taskId: string, since: number): number {
+    const task = taskByIdRef.current.get(taskId);
+    return task && since < task.created_at ? task.created_at : since;
   }
 
-  function sessionEndMs(startedAt: number, kind: SessionKind): number {
-    const now = Date.now();
-    const plannedMs = plannedRef.current * 1000;
-    const cap = startedAt + plannedMs;
-    if (kind === "focus") {
-      return Math.max(startedAt + 1, Math.min(now, cap));
-    }
-    return Math.max(startedAt + 1, Math.min(now, cap));
+  function sessionEndMs(startedAt: number): number {
+    const cap = startedAt + plannedRef.current * 1000;
+    return Math.max(startedAt + 1, Math.min(Date.now(), cap));
   }
 
   useEffect(() => {
@@ -183,7 +239,7 @@ export function PomodoroView({
 
   // Apply duration changes while idle so the next session uses new settings.
   useEffect(() => {
-    if (statusRef.current !== "idle" || startedAtRef.current != null) return;
+    if (statusRef.current !== "idle" || segmentStartedAtRef.current != null) return;
     if (!settings.breaksEnabled && isBreakPhase(phaseRef.current)) {
       setPhase("focus");
       const next = plannedFor("focus", settings);
@@ -196,21 +252,23 @@ export function PomodoroView({
     setRemaining(next);
   }, [settings]);
 
+  async function refreshTodayFocus() {
+    const since = startOfLocalDayMs();
+    const [rows, total] = await Promise.all([
+      listFocusCountsSince(since),
+      countFocusSessionsTotalSince(since),
+    ]);
+    setTodayByTask(new Map(rows.map((row) => [row.task_id, row.count])));
+    setTodayTotal(total);
+  }
+
   useEffect(() => {
-    if (!selectedTask) {
-      setTodayCount(0);
-      setTodayTotal(0);
-      return;
-    }
     let cancelled = false;
     const since = startOfLocalDayMs();
-    Promise.all([
-      countFocusSessionsSince(selectedTask.id, since),
-      countFocusSessionsTotalSince(since),
-    ])
-      .then(([taskCount, total]) => {
+    Promise.all([listFocusCountsSince(since), countFocusSessionsTotalSince(since)])
+      .then(([rows, total]) => {
         if (cancelled) return;
-        setTodayCount(taskCount);
+        setTodayByTask(new Map(rows.map((row) => [row.task_id, row.count])));
         setTodayTotal(total);
       })
       .catch((err) => {
@@ -219,87 +277,80 @@ export function PomodoroView({
     return () => {
       cancelled = true;
     };
-  }, [selectedTask?.id, dataEpoch, todayKey]);
+  }, [focusKey, dataEpoch, todayKey]);
 
-  async function refreshTodayFocus() {
-    const selectedId = selectedTaskRef.current?.id ?? null;
-    const since = startOfLocalDayMs();
-    const [taskCount, total] = await Promise.all([
-      selectedId ? countFocusSessionsSince(selectedId, since) : Promise.resolve(0),
-      countFocusSessionsTotalSince(since),
-    ]);
-    if ((selectedTaskRef.current?.id ?? null) !== selectedId) return;
-    setTodayCount(taskCount);
-    setTodayTotal(total);
-  }
-
-  async function persistSession(completed: boolean, taskId?: string | null) {
-    const id = taskId ?? sessionTaskIdRef.current ?? selectedTaskRef.current?.id;
-    const startedAt = id ? sessionStartMs(id) : null;
-    if (!id || startedAt == null) return;
-    const kind = toSessionKind(phaseRef.current);
-    let credit = 0;
-    if (completed && kind === "focus") {
-      credit = Math.max(0, 10 - creditedTenthsRef.current) / 10;
-      if (credit <= 0) return;
-    }
-    const endedAt = sessionEndMs(startedAt, kind);
-    try {
-      await recordPomodoroSession({
-        task_id: id,
-        kind,
-        planned_seconds: plannedRef.current,
-        started_at: startedAt,
-        ended_at: endedAt,
-        completed,
-        credit,
-      });
-      onSessionsChanged?.();
-      if (completed && kind === "focus") {
-        await refreshTodayFocus();
-      }
-    } catch (err) {
-      const message = String(err);
-      if (message.includes("Task not found")) return;
-      setError(message);
-    }
-  }
-
-  async function creditElapsedFocus(taskId: string) {
-    if (finishingRef.current || phaseRef.current !== "focus") return;
-    if (startedAtRef.current == null) return;
-    if (sessionTaskIdRef.current != null && sessionTaskIdRef.current !== taskId) {
-      return;
-    }
+  async function writeSessions(
+    rows: { taskId: string; since: number; credit: number; share: number; completed: boolean }[],
+    kind: SessionKind,
+  ) {
+    if (rows.length === 0) return;
     const planned = plannedRef.current;
-    if (planned <= 0) return;
-    const progress = Math.min(
-      1,
-      Math.max(0, (planned - remainingRef.current) / planned),
+    const results = await Promise.allSettled(
+      rows.map((row) => {
+        const startedAt = sessionStartMs(row.taskId, row.since);
+        return recordPomodoroSession({
+          task_id: row.taskId,
+          kind,
+          planned_seconds: planned,
+          started_at: startedAt,
+          ended_at: sessionEndMs(startedAt),
+          completed: row.completed,
+          credit: row.credit,
+          share: row.share,
+        });
+      }),
     );
-    const sliceTenths = Math.round(progress * 10) - creditedTenthsRef.current;
-    if (sliceTenths <= 0) return;
-    creditedTenthsRef.current += sliceTenths;
-    const startedAt = sessionStartMs(taskId);
-    if (startedAt == null) return;
-    const endedAt = sessionEndMs(startedAt, "focus");
-    sliceStartedAtRef.current = endedAt;
+    for (const result of results) {
+      if (result.status === "rejected") {
+        const message = String(result.reason);
+        if (!message.includes("Task not found")) setError(message);
+      }
+    }
+    onSessionsChanged?.();
     try {
-      await recordPomodoroSession({
-        task_id: taskId,
-        kind: "focus",
-        planned_seconds: planned,
-        started_at: startedAt,
-        ended_at: endedAt,
-        completed: true,
-        credit: sliceTenths / 10,
-      });
-      onSessionsChanged?.();
       await refreshTodayFocus();
     } catch (err) {
-      creditedTenthsRef.current -= sliceTenths;
-      const message = String(err);
-      if (!message.includes("Task not found")) setError(message);
+      setError(String(err));
+    }
+  }
+
+  async function writeCredits(credits: LedgerCredit[]) {
+    await writeSessions(
+      credits.map((credit) => ({ ...credit, completed: true })),
+      "focus",
+    );
+  }
+
+  /** Close the segment under way: credit a finished focus, or log what was cut short. */
+  async function closeSegment(completed: boolean) {
+    if (segmentStartedAtRef.current == null) return;
+    const started = segmentStartedAtRef.current;
+    if (phaseRef.current === "focus") {
+      const ledger = ledgerRef.current;
+      ledgerRef.current = emptyLedger();
+      if (completed) {
+        await writeCredits(settleLedger(ledger, 1).credits);
+      } else {
+        await writeSessions(
+          ledger.active.map((entry) => ({
+            taskId: entry.taskId,
+            since: entry.since,
+            credit: 0,
+            share: 0,
+            completed: false,
+          })),
+          "focus",
+        );
+      }
+      return;
+    }
+    const taskId = breakTaskIdRef.current;
+    breakTaskIdRef.current = null;
+    if (taskId && taskByIdRef.current.has(taskId)) {
+      await writeSessions(
+        [{ taskId, since: started, credit: 0, share: 0, completed }],
+        "break",
+      );
     }
   }
 
@@ -311,8 +362,8 @@ export function PomodoroView({
     if (!completedFocus) return "break";
 
     try {
-      const todayTotal = await countFocusSessionsTotalSince(startOfLocalDayMs());
-      const tenths = Math.round(todayTotal * 10);
+      const total = await countFocusSessionsTotalSince(startOfLocalDayMs());
+      const tenths = Math.round(total * 10);
       if (
         cfg.longBreakEnabled &&
         cfg.longBreakInterval > 0 &&
@@ -342,15 +393,14 @@ export function PomodoroView({
     const shouldAuto =
       (nextPhase === "focus" && cfg.autoStartFocus) ||
       (isBreakPhase(nextPhase) && cfg.autoStartBreak && cfg.breaksEnabled);
-    if (!shouldAuto || !selectedTaskRef.current) return;
+    if (!shouldAuto || liveTaskIds().length === 0) return;
     window.setTimeout(() => {
       if (statusRef.current !== "idle" || finishingRef.current) return;
-      if (!selectedTaskRef.current) return;
-      creditedTenthsRef.current = 0;
-      const now = Date.now();
-      startedAtRef.current = now;
-      bindSessionTask(selectedTaskRef.current.id);
+      const ids = liveTaskIds();
+      if (ids.length === 0) return;
+      phaseRef.current = nextPhase;
       plannedRef.current = plannedFor(nextPhase, settingsRef.current);
+      beginSegment(nextPhase, ids);
       setRemaining(plannedRef.current);
       setStatus("running");
     }, 0);
@@ -374,12 +424,12 @@ export function PomodoroView({
         : settingsRef.current.focusEndVibrate;
       if (vibrate) vibratePomodoroEnd();
     }
-    await persistSession(completed);
-    clearSessionClock();
-    creditedTenthsRef.current = 0;
+    await closeSegment(completed);
+    clearSegment();
 
     const nextPhase = await nextPhaseFrom(current, completed);
     const nextPlanned = plannedFor(nextPhase, settingsRef.current);
+    phaseRef.current = nextPhase;
     setPhase(nextPhase);
     plannedRef.current = nextPlanned;
     setRemaining(nextPlanned);
@@ -387,45 +437,52 @@ export function PomodoroView({
     maybeAutoStart(nextPhase);
   }
 
+  function pauseIfNobodyFocusing() {
+    if (!isFocusLive() || ledgerRef.current.active.length > 0) return;
+    if (statusRef.current !== "running") return;
+    if (endsAtRef.current != null) {
+      const left = secondsUntil(endsAtRef.current);
+      remainingRef.current = left;
+      setRemaining(left);
+    }
+    setStatus("paused");
+  }
+
+  // Follow the tasks in the pomodoro: credit and drop the ones that were
+  // completed or deleted, and let tasks added while paused join the ledger.
   useEffect(() => {
-    const next = selectedTask
-      ? `${selectedTask.id}:${selectedTask.status}`
-      : null;
-    const prev = boundTaskKeyRef.current;
-    boundTaskKeyRef.current = next;
-
-    if (prev === next) return;
-    const active =
-      statusRef.current === "running" || statusRef.current === "paused";
-    if (!active || startedAtRef.current == null) return;
-
-    const prevId = taskIdFromBoundKey(prev);
-    const deleted = prev != null && next == null;
-    const completed =
-      selectedTask != null &&
-      selectedTask.status === "done" &&
-      prevId === selectedTask.id &&
-      prev != null &&
-      prev.endsWith(":todo");
-
-    const completingFocus =
-      completed &&
-      phaseRef.current === "focus" &&
-      sessionTaskIdRef.current === selectedTask.id;
-    void (async () => {
-      if (completingFocus) {
-        await creditElapsedFocus(selectedTask.id);
+    if (finishingRef.current) return;
+    const credits: LedgerCredit[] = [];
+    const kept: string[] = [];
+    const live = isFocusLive();
+    const progress = live ? currentProgress() : 0;
+    const known = knownStatusRef.current;
+    const seen = new Map<string, Task["status"]>();
+    for (const id of focusIdsRef.current) {
+      const task = taskByIdMap.get(id);
+      if (!task || isTaskDeleted(task)) {
+        ledgerRef.current = dropFromLedger(ledgerRef.current, id);
+        continue;
       }
-      if ((deleted || completingFocus) && statusRef.current === "running") {
-        if (statusRef.current === "running" && endsAtRef.current != null) {
-          const left = secondsUntil(endsAtRef.current);
-          remainingRef.current = left;
-          setRemaining(left);
+      if (task.status === "done" && known.get(id) === "todo") {
+        if (live) {
+          const result = leaveLedger(ledgerRef.current, id, progress);
+          ledgerRef.current = result.ledger;
+          if (result.credit) credits.push(result.credit);
         }
-        setStatus("paused");
+        continue;
       }
-    })();
-  }, [selectedTask]);
+      seen.set(id, task.status);
+      kept.push(id);
+      if (live) {
+        ledgerRef.current = joinLedger(ledgerRef.current, id, progress, Date.now());
+      }
+    }
+    knownStatusRef.current = seen;
+    setFocusIds(kept);
+    if (credits.length > 0) void writeCredits(credits);
+    pauseIfNobodyFocusing();
+  }, [taskByIdMap, focusTaskIds]);
 
   useEffect(() => {
     if (status !== "running") return;
@@ -436,19 +493,6 @@ export function PomodoroView({
       if (finishingRef.current || statusRef.current !== "running") return;
       const endsAt = endsAtRef.current;
       if (endsAt == null) return;
-      const taskId = sessionTaskIdRef.current ?? selectedTaskRef.current?.id;
-      if (taskId && phaseRef.current === "focus") {
-        const start = sessionStartMs(taskId);
-        if (
-          start != null &&
-          Date.now() - start >= plannedRef.current * 1000
-        ) {
-          remainingRef.current = 0;
-          setRemaining(0);
-          void finishSegment(true);
-          return;
-        }
-      }
       const next = secondsUntil(endsAt);
       if (next !== remainingRef.current) {
         remainingRef.current = next;
@@ -498,7 +542,15 @@ export function PomodoroView({
   }, [status]);
 
   function start() {
-    if (!selectedTaskRef.current) return;
+    let ids = liveTaskIds();
+    if (ids.length === 0) {
+      // An idle, empty pomodoro starts with the selected task it offers.
+      const offered = candidateRef.current;
+      if (!offered || statusRef.current !== "idle") return;
+      ids = [offered.id];
+      knownStatusRef.current.set(offered.id, offered.status);
+      setFocusIds(ids);
+    }
     setError(null);
     if (statusRef.current === "idle") {
       if (
@@ -511,13 +563,16 @@ export function PomodoroView({
         plannedRef.current = next;
         setRemaining(next);
       }
-      creditedTenthsRef.current = 0;
-      const now = Date.now();
-      startedAtRef.current = now;
-      bindSessionTask(selectedTaskRef.current.id);
       plannedRef.current = plannedFor(phaseRef.current, settingsRef.current);
+      beginSegment(phaseRef.current, ids);
       if (remainingRef.current <= 0) {
         setRemaining(plannedRef.current);
+      }
+    } else if (isFocusLive()) {
+      const progress = currentProgress();
+      const now = Date.now();
+      for (const id of ids) {
+        ledgerRef.current = joinLedger(ledgerRef.current, id, progress, now);
       }
     }
     setStatus("running");
@@ -533,10 +588,17 @@ export function PomodoroView({
   }
 
   async function skip() {
-    if (!selectedTaskRef.current) return;
-    if (statusRef.current === "idle" && startedAtRef.current == null) {
+    if (
+      liveTaskIds().length === 0 &&
+      segmentStartedAtRef.current == null &&
+      !candidateRef.current
+    ) {
+      return;
+    }
+    if (statusRef.current === "idle" && segmentStartedAtRef.current == null) {
       const nextPhase = await nextPhaseFrom(phaseRef.current, false);
       const nextPlanned = plannedFor(nextPhase, settingsRef.current);
+      phaseRef.current = nextPhase;
       setPhase(nextPhase);
       plannedRef.current = nextPlanned;
       setRemaining(nextPlanned);
@@ -546,92 +608,123 @@ export function PomodoroView({
   }
 
   async function reset() {
-    if (startedAtRef.current != null) {
-      await persistSession(false);
+    if (segmentStartedAtRef.current != null) {
+      await closeSegment(false);
     }
-    clearSessionClock();
-    creditedTenthsRef.current = 0;
+    clearSegment();
     finishingRef.current = false;
     setStatus("idle");
+    phaseRef.current = "focus";
     setPhase("focus");
     const next = plannedFor("focus", settingsRef.current);
     plannedRef.current = next;
     setRemaining(next);
   }
 
+  /** Stop focusing on one task; the pomodoro carries on while others remain. */
+  function stopTask(taskId: string) {
+    setError(null);
+    if (isFocusLive()) {
+      const result = leaveLedger(ledgerRef.current, taskId, currentProgress());
+      ledgerRef.current = result.ledger;
+      if (result.credit) void writeCredits([result.credit]);
+    } else {
+      ledgerRef.current = dropFromLedger(ledgerRef.current, taskId);
+    }
+    if (breakTaskIdRef.current === taskId) {
+      breakTaskIdRef.current = liveTaskIds().find((id) => id !== taskId) ?? null;
+    }
+    setFocusIds(focusIdsRef.current.filter((id) => id !== taskId));
+    pauseIfNobodyFocusing();
+  }
+
   useEffect(() => {
-    if (!playToken || playToken === lastPlayTokenRef.current) return;
-    lastPlayTokenRef.current = playToken;
+    if (!playRequest || playRequest.token === lastPlayTokenRef.current) return;
+    lastPlayTokenRef.current = playRequest.token;
+    void handlePlay(playRequest.token, playRequest.taskIds);
+  }, [playRequest]);
 
-    const task = selectedTaskRef.current;
-    if (!task) return;
+  async function handlePlay(token: number, taskIds: readonly string[]) {
+    // A pomodoro that is ringing right now finishes writing its sessions first.
+    for (let tries = 0; finishingRef.current && tries < 100; tries += 1) {
+      await new Promise((resolve) => window.setTimeout(resolve, 20));
+    }
+    if (lastPlayTokenRef.current !== token) return;
+    const wanted = [...new Set(taskIds)].filter((id) => {
+      const task = taskByIdRef.current.get(id);
+      return task != null && !isTaskDeleted(task);
+    });
+    if (wanted.length === 0) return;
 
-    void (async () => {
-      const taskId = task.id;
-      const focusLive =
-        phaseRef.current === "focus" &&
-        startedAtRef.current != null &&
-        (statusRef.current === "running" || statusRef.current === "paused");
-
-      if (focusLive) {
-        const outgoingId = sessionTaskIdRef.current;
-        if (outgoingId && outgoingId !== taskId) {
-          await creditElapsedFocus(outgoingId);
-          if (statusRef.current === "running") {
-            startedAtRef.current = Date.now();
-            bindSessionTask(taskId);
-          } else {
-            bindSessionTask(taskId, false);
-          }
-        } else {
-          bindSessionTask(taskId, false);
-        }
-        setError(null);
-        if (statusRef.current !== "running") setStatus("running");
-        return;
+    if (isFocusLive()) {
+      // Join the focus that is already under way.
+      const joining = wanted.filter((id) => !focusIdsRef.current.includes(id));
+      if (joining.length > 0) setFocusIds([...focusIdsRef.current, ...joining]);
+      const progress = currentProgress();
+      const now = Date.now();
+      for (const id of wanted) {
+        const task = taskByIdRef.current.get(id);
+        if (task) knownStatusRef.current.set(id, task.status);
+        ledgerRef.current = joinLedger(ledgerRef.current, id, progress, now);
       }
-
-      // A break (running, paused, or waiting) starts a new focus pomodoro.
       setError(null);
-      finishingRef.current = true;
-      if (statusRef.current === "running" && endsAtRef.current != null) {
-        const left = secondsUntil(endsAtRef.current);
-        remainingRef.current = left;
-        setRemaining(left);
-      }
-      endsAtRef.current = null;
-      const hadClock = startedAtRef.current != null;
-      setStatus("idle");
-      if (hadClock) await persistSession(false);
-      await new Promise((resolve) => window.setTimeout(resolve, 0));
-      if (lastPlayTokenRef.current !== playToken) {
-        finishingRef.current = false;
-        return;
-      }
-      const current = selectedTaskRef.current;
-      if (!current) {
-        finishingRef.current = false;
-        return;
-      }
-      creditedTenthsRef.current = 0;
-      clearSessionClock();
-      const next = plannedFor("focus", settingsRef.current);
-      phaseRef.current = "focus";
-      plannedRef.current = next;
-      remainingRef.current = next;
-      startedAtRef.current = Date.now();
-      bindSessionTask(current.id);
-      setPhase("focus");
-      setRemaining(next);
-      finishingRef.current = false;
-      setStatus("running");
-    })();
-  }, [playToken]);
+      if (statusRef.current !== "running") setStatus("running");
+      return;
+    }
 
-  async function toggleBoundTask() {
-    const task = selectedTaskRef.current;
-    if (!task || togglingDone) return;
-    setTogglingDone(true);
+    // No focus under way: a break (running, paused or waiting) ends and a new
+    // focus pomodoro starts. ▶ on a task already in the pomodoro keeps all of
+    // them; ▶ on another task focuses on that task alone, and tasks picked
+    // together focus on exactly those tasks.
+    const [single] = wanted;
+    const ids =
+      wanted.length === 1 && focusIdsRef.current.includes(single)
+        ? liveTaskIds()
+        : wanted;
+    setError(null);
+    finishingRef.current = true;
+    if (statusRef.current === "running" && endsAtRef.current != null) {
+      const left = secondsUntil(endsAtRef.current);
+      remainingRef.current = left;
+      setRemaining(left);
+    }
+    endsAtRef.current = null;
+    const hadSegment = segmentStartedAtRef.current != null;
+    setStatus("idle");
+    if (hadSegment) await closeSegment(false);
+    await new Promise((resolve) => window.setTimeout(resolve, 0));
+    if (lastPlayTokenRef.current !== token) {
+      finishingRef.current = false;
+      return;
+    }
+    clearSegment();
+    const startIds = ids.filter((id) => {
+      const row = taskByIdRef.current.get(id);
+      return row != null && !isTaskDeleted(row);
+    });
+    if (startIds.length === 0) {
+      finishingRef.current = false;
+      return;
+    }
+    setFocusIds(startIds);
+    for (const id of startIds) {
+      const row = taskByIdRef.current.get(id);
+      if (row) knownStatusRef.current.set(id, row.status);
+    }
+    const next = plannedFor("focus", settingsRef.current);
+    phaseRef.current = "focus";
+    plannedRef.current = next;
+    remainingRef.current = next;
+    beginSegment("focus", startIds);
+    setPhase("focus");
+    setRemaining(next);
+    finishingRef.current = false;
+    setStatus("running");
+  }
+
+  async function toggleTask(task: Task) {
+    if (togglingId) return;
+    setTogglingId(task.id);
     setError(null);
     try {
       const markingDone = task.status === "todo";
@@ -647,13 +740,17 @@ export function PomodoroView({
     } catch (err) {
       setError(String(err));
     } finally {
-      setTogglingDone(false);
+      setTogglingId(null);
     }
   }
 
   const progress =
     plannedRef.current > 0 ? 1 - remaining / plannedRef.current : 0;
   const ringPhase = phase === "focus" ? "focus" : "break";
+  const hasTasks = focusTasks.length > 0;
+  const timing = status !== "idle";
+  const many = focusTasks.length > 1;
+  const candidateTitle = candidate ? formatTaskLineage(candidate, taskByIdMap) : "";
 
   return (
     <div className={`view pomodoro-view${fullscreen ? " is-fullscreen" : ""}`}>
@@ -675,40 +772,95 @@ export function PomodoroView({
         )}
       </header>
 
-      {!selectedTask && status === "idle" ? (
+      {!hasTasks && !timing && !candidate ? (
         <div className="pomodoro-locked">
           <p>{t("pomodoro.pickTask")}</p>
         </div>
       ) : (
         <div className="pomodoro-panel">
           <div className="pomodoro-task">
-            <span className="chip-label">{t("pomodoro.focusingOn")}</span>
-            <div className="pomodoro-task-line">
-              {selectedTask && (
-                <button
-                  type="button"
-                  className={`task-check${selectedTask.status === "done" ? " is-done" : ""}`}
-                  aria-label={
-                    selectedTask.status === "done" ? t("common.markTodo") : t("common.markDone")
-                  }
-                  disabled={togglingDone}
-                  onClick={() => void toggleBoundTask()}
-                />
-              )}
-              <strong>
-                {selectedTaskTitle ?? lastTaskTitleRef.current ?? t("pomodoro.taskDeleted")}
-              </strong>
-            </div>
-            {selectedTask ? (
-              <span className="focus-count">
-                {t("pomodoro.todayCount", {
-                  count: formatPomodoroAmount(todayCount),
-                  total: formatPomodoroAmount(todayTotal),
+            <span className="chip-label">
+              {many
+                ? t("pomodoro.focusingOnMany", { count: focusTasks.length })
+                : candidate
+                  ? t("pomodoro.candidateLabel")
+                  : t("pomodoro.focusingOn")}
+            </span>
+            {candidate ? (
+              <>
+                <ul className="pomodoro-task-list">
+                  <li className="pomodoro-task-item is-candidate">
+                    <strong className="pomodoro-task-title" title={candidateTitle}>
+                      {candidateTitle}
+                    </strong>
+                    <span
+                      className="pomodoro-task-today"
+                      title={t("pomodoro.taskTodayTitle", {
+                        count: formatPomodoroAmount(todayByTask.get(candidate.id) ?? 0),
+                      })}
+                    >
+                      {t("pomodoro.taskToday", {
+                        count: formatPomodoroAmount(todayByTask.get(candidate.id) ?? 0),
+                      })}
+                    </span>
+                  </li>
+                </ul>
+                <p className="pomodoro-task-candidate-hint">{t("pomodoro.candidateHint")}</p>
+              </>
+            ) : hasTasks ? (
+              <ul className={`pomodoro-task-list${many ? " is-multi" : ""}`}>
+                {focusTasks.map((task) => {
+                  const title = formatTaskLineage(task, taskByIdMap);
+                  const done = task.status === "done";
+                  const todayCount = todayByTask.get(task.id) ?? 0;
+                  return (
+                    <li key={task.id} className="pomodoro-task-item">
+                      <button
+                        type="button"
+                        className={`task-check${done ? " is-done" : ""}`}
+                        aria-label={done ? t("common.markTodo") : t("common.markDone")}
+                        title={done ? t("common.markTodo") : t("common.markDone")}
+                        disabled={togglingId != null}
+                        onClick={() => void toggleTask(task)}
+                      />
+                      <strong className="pomodoro-task-title" title={title}>
+                        {title}
+                      </strong>
+                      <span
+                        className="pomodoro-task-today"
+                        title={t("pomodoro.taskTodayTitle", {
+                          count: formatPomodoroAmount(todayCount),
+                        })}
+                      >
+                        {t("pomodoro.taskToday", { count: formatPomodoroAmount(todayCount) })}
+                      </span>
+                      <button
+                        type="button"
+                        className="pomodoro-task-stop"
+                        title={timing ? t("pomodoro.stopTask") : t("pomodoro.removeTask")}
+                        aria-label={
+                          timing
+                            ? t("pomodoro.stopTaskNamed", { title: task.title })
+                            : t("pomodoro.removeTaskNamed", { title: task.title })
+                        }
+                        onClick={() => stopTask(task.id)}
+                      >
+                        <StopIcon />
+                      </button>
+                    </li>
+                  );
                 })}
-              </span>
+              </ul>
             ) : (
-              <span className="focus-count">{t("pomodoro.taskDeletedPaused")}</span>
+              <p className="pomodoro-task-empty">
+                {status === "paused" && phase === "focus"
+                  ? t("pomodoro.noTasksPaused")
+                  : t("pomodoro.noTasks")}
+              </p>
             )}
+            <span className="focus-count">
+              {t("pomodoro.todayTotal", { total: formatPomodoroAmount(todayTotal) })}
+            </span>
           </div>
 
           <div
@@ -734,7 +886,7 @@ export function PomodoroView({
                 type="button"
                 className={`primary-btn${status === "paused" ? " is-resume" : ""}`}
                 onClick={start}
-                disabled={!selectedTask}
+                disabled={!hasTasks && !candidate}
               >
                 {status === "paused" ? t("pomodoro.resume") : t("pomodoro.start")}
               </button>

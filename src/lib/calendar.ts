@@ -1,5 +1,6 @@
 import type { PomodoroSession, Task } from "./api";
 import { WEEKDAY_SHORT, type AppLocale } from "./i18n";
+import { sessionShare } from "./sessionShare";
 
 /** 与 `Date.getDay()` 一致：0=周日 … 6=周六 */
 export type WeekStartsOn = 0 | 1 | 2 | 3 | 4 | 5 | 6;
@@ -212,7 +213,10 @@ export function focusSessionsOnDay(
   );
 }
 
-/** Completed focus sessions that started on this local day. */
+/**
+ * Real pomodoros finished on this local day. A pomodoro shared by several
+ * tasks counts once, however many tasks ran in it.
+ */
 export function completedFocusCountOnDay(
   sessions: PomodoroSession[],
   day: Date,
@@ -221,7 +225,10 @@ export function completedFocusCountOnDay(
   const end = addDays(startOfLocalDay(day), 1).getTime();
   let count = 0;
   for (const session of sessions) {
-    if (session.started_at >= start && session.started_at < end) count += 1;
+    if (session.kind !== "focus" || !session.completed) continue;
+    if (session.started_at >= start && session.started_at < end) {
+      count += sessionShare(session);
+    }
   }
   return count;
 }
@@ -240,6 +247,44 @@ export function clipSessionToDay(
   const startMin = (startMs - dayStart) / 60_000;
   const endMin = (endMs - dayStart) / 60_000;
   return { startMin, endMin };
+}
+
+export interface SessionLane {
+  lane: number;
+  lanes: number;
+}
+
+/**
+ * Stack blocks that overlap in time into lanes, so tasks that shared a
+ * pomodoro show side by side instead of covering each other.
+ */
+export function assignSessionLanes(
+  items: { id: string; start: number; end: number }[],
+): Map<string, SessionLane> {
+  const sorted = [...items].sort((a, b) => a.start - b.start || a.end - b.end);
+  const out = new Map<string, SessionLane>();
+  let cluster: { id: string; lane: number }[] = [];
+  let laneEnds: number[] = [];
+  let clusterEnd = -Infinity;
+  const flush = () => {
+    for (const item of cluster) out.set(item.id, { lane: item.lane, lanes: laneEnds.length });
+    cluster = [];
+    laneEnds = [];
+  };
+  for (const item of sorted) {
+    if (item.start >= clusterEnd) flush();
+    let lane = laneEnds.findIndex((end) => end <= item.start);
+    if (lane < 0) {
+      lane = laneEnds.length;
+      laneEnds.push(item.end);
+    } else {
+      laneEnds[lane] = item.end;
+    }
+    cluster.push({ id: item.id, lane });
+    clusterEnd = cluster.length === 1 ? item.end : Math.max(clusterEnd, item.end);
+  }
+  flush();
+  return out;
 }
 
 export function countDayActivity(

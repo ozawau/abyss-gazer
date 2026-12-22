@@ -9,6 +9,8 @@ interface TaskRowMenuProps {
   x: number;
   y: number;
   onEdit: () => void;
+  /** Start picking several tasks, beginning with this one. */
+  onSelectMany?: () => void;
   onOpenTemplate?: () => void;
   onCreateSubtask: () => void;
   onAttachAsSubtask?: () => void;
@@ -92,6 +94,7 @@ export function TaskRowMenu({
   x,
   y,
   onEdit,
+  onSelectMany,
   onOpenTemplate,
   onCreateSubtask,
   onAttachAsSubtask,
@@ -144,6 +147,11 @@ export function TaskRowMenu({
       <button type="button" role="menuitem" onClick={onEdit}>
         {t("common.edit")}
       </button>
+      {onSelectMany && (
+        <button type="button" role="menuitem" onClick={onSelectMany}>
+          {t("tasks.selectMany")}
+        </button>
+      )}
       {onOpenTemplate && (
         <button type="button" role="menuitem" onClick={onOpenTemplate}>
           {t("tasks.openTemplate")}

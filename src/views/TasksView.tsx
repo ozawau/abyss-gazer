@@ -7,6 +7,7 @@ import {
   type FormEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from "react";
 import { CategoryDialog } from "../components/CategoryDialog";
 import { CategoryPicker } from "../components/CategoryPicker";
@@ -25,7 +26,7 @@ import {
 import { TaskRowMenu, type TaskMoveAction } from "../components/TaskRowMenu";
 import { useI18n } from "../components/LocaleProvider";
 import { useDismissOnAndroidBack } from "../lib/androidBack";
-import { formatPomodoroAmount } from "../lib/pomodoroTimer";
+import { formatPomodoroAmount, type PomodoroTick } from "../lib/pomodoroTimer";
 import {
   Category,
   createCategory,
@@ -64,7 +65,7 @@ import {
   recurrenceLabel,
 } from "../lib/taskRecurrence";
 import { useLocalToday } from "../lib/useLocalToday";
-import { ChevronDownIcon, GripIcon, PlayIcon } from "../components/Icons";
+import { ChevronDownIcon, GripIcon, PlayIcon, SelectManyIcon } from "../components/Icons";
 import { isAndroidDevice } from "../lib/viewport";
 import {
   applyAncestorFields,
@@ -104,11 +105,19 @@ function StatDuration({ totalMinutes }: { totalMinutes: number }) {
 export type { CategoryFilter } from "../lib/categoryFilter";
 
 interface TasksViewProps {
+  /** Tabs to the other task lists, shown in the header. */
+  tabs?: ReactNode;
   tasks: Task[];
   selectedTaskId: string | null;
   onSelectTask: (id: string | null) => void;
   onTasksChange: (tasks: Task[]) => void;
   onStartPomodoro: (taskId: string) => void;
+  /** Start one pomodoro for several tasks picked together (or add them to the focus under way). */
+  onStartPomodoroTasks?: (taskIds: string[]) => void;
+  /** Tasks in the running or paused pomodoro. */
+  pomodoroTaskIds?: ReadonlySet<string>;
+  pomodoroTick?: PomodoroTick | null;
+  onOpenPomodoro?: () => void;
   onOpenTemplate?: (templateId: string) => void;
   focusTaskId?: string | null;
   mode?: "active" | "templates";
@@ -304,13 +313,36 @@ function dropTargetFromPoint(
 }
 
 const TASK_DRAG_ENABLED = !/Android/i.test(navigator.userAgent);
+const NO_POMODORO_TASKS: ReadonlySet<string> = new Set();
+/** Clicks on these controls inside a row do not select the row. */
+const ROW_CONTROLS =
+  ".task-check, .task-play, .task-select, .task-toggle, .task-actions, .category-picker, .clock-estimate-picker, input, textarea";
+/** ⌘-click on macOS, Ctrl-click elsewhere, adds a task to the selection. */
+const MULTI_SELECT_KEY: "metaKey" | "ctrlKey" = /Mac|iPhone|iPad/i.test(
+  navigator.platform || navigator.userAgent,
+)
+  ? "metaKey"
+  : "ctrlKey";
+
+type PomodoroMark = "focus" | "break" | "paused";
+
+function pomodoroMarkOf(tick: PomodoroTick | null): PomodoroMark | null {
+  if (!tick || tick.status === "idle") return null;
+  if (tick.status === "paused") return "paused";
+  return tick.phase === "focus" ? "focus" : "break";
+}
 
 export function TasksView({
+  tabs,
   tasks,
   selectedTaskId,
   onSelectTask,
   onTasksChange,
   onStartPomodoro,
+  onStartPomodoroTasks,
+  pomodoroTaskIds = NO_POMODORO_TASKS,
+  pomodoroTick = null,
+  onOpenPomodoro,
   onOpenTemplate,
   focusTaskId,
   mode = "active",
@@ -358,9 +390,15 @@ export function TasksView({
     if (!busy) setPendingDeleteTask(null);
   }, deleteDialogRef);
   const [detailTask, setDetailTask] = useState<Task | null>(null);
-  const [todayFocusByTask, setTodayFocusByTask] = useState<Map<string, number>>(
-    () => new Map(),
-  );
+  /** Multi-select: tasks picked to start one pomodoro together. */
+  const [selecting, setSelecting] = useState(false);
+  const [picked, setPicked] = useState<string[]>([]);
+  /** Where a Shift-click range starts. */
+  const pickAnchorRef = useRef<string | null>(null);
+  const selectBarRef = useRef<HTMLDivElement>(null);
+  const [todayFocusByTask, setTodayFocusByTask] = useState<
+    Map<string, { count: number; share: number }>
+  >(() => new Map());
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => {
     try {
@@ -399,8 +437,8 @@ export function TasksView({
     listFocusCountsSince(startOfLocalDayMs())
       .then((rows) => {
         if (cancelled) return;
-        const map = new Map<string, number>();
-        for (const row of rows) map.set(row.task_id, row.count);
+        const map = new Map<string, { count: number; share: number }>();
+        for (const row of rows) map.set(row.task_id, { count: row.count, share: row.share });
         setTodayFocusByTask(map);
       })
       .catch(() => {
@@ -515,6 +553,11 @@ export function TasksView({
     };
   }, [locale]);
 
+  const pomodoroMark = pomodoroMarkOf(pomodoroTick);
+  /** ▶ joins a focus that is running or paused; otherwise it starts a new one. */
+  const focusLive =
+    pomodoroTick != null && pomodoroTick.status !== "idle" && pomodoroTick.phase === "focus";
+
   const categoryStats = useMemo(() => {
     let todayFocusSessions = 0;
     let todayFocusedTasks = 0;
@@ -523,10 +566,11 @@ export function TasksView({
     let remainingPomodoros = 0;
 
     for (const task of filteredTasks) {
-      const todayCount = todayFocusByTask.get(task.id) ?? 0;
-      if (todayCount > 0) {
+      const today = todayFocusByTask.get(task.id);
+      if (today && today.count > 0) {
         todayFocusedTasks += 1;
-        todayFocusSessions += todayCount;
+        // A pomodoro shared by several tasks counts once in the day's total.
+        todayFocusSessions += today.share;
       }
       if (task.status === "done") {
         doneCount += 1;
@@ -580,6 +624,44 @@ export function TasksView({
     }
     return map;
   }, [boardTasks, collapsedIds]);
+
+  /** Rows that can be picked, top to bottom as shown. Completed parents cannot. */
+  const selectableIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const group of PRIORITY_GROUPS) {
+      for (const node of grouped[group.id]) {
+        if (node.task.status !== "done") ids.push(node.task.id);
+      }
+    }
+    return ids;
+  }, [grouped]);
+  const pickedSet = useMemo(() => new Set(picked), [picked]);
+
+  // Picks follow the rows on screen: a task that is filtered out, folded away
+  // or completed leaves the selection.
+  useEffect(() => {
+    const shown = new Set(selectableIds);
+    setPicked((prev) => {
+      const next = prev.filter((id) => shown.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [selectableIds]);
+
+  useDismissOnAndroidBack(selecting, endSelecting, selectBarRef);
+
+  useEffect(() => {
+    if (!selecting) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      const bar = selectBarRef.current;
+      if (!bar || bar.closest(".view-slot.is-hidden")) return;
+      // An open dialog or menu takes the Escape first.
+      if (document.querySelector('[aria-modal="true"], .task-context-menu')) return;
+      endSelecting();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selecting]);
 
   const draggingTask = drag
     ? tasks.find((t) => t.id === drag.taskId) ?? null
@@ -937,7 +1019,8 @@ export function TasksView({
   }
 
   function showTaskHover(id: string, x: number, y: number) {
-    if (dragRef.current) return;
+    // No detail card while dragging, or while clicking through rows to pick them.
+    if (dragRef.current || selecting) return;
     cancelHoverHide();
     if (hoverTaskId === id) return;
     hoverPos.current = { x, y };
@@ -973,15 +1056,9 @@ export function TasksView({
     e: ReactPointerEvent<HTMLLIElement>,
     task: Task,
   ) {
-    if (!TASK_DRAG_ENABLED || e.button !== 0 || busy) return;
+    if (!TASK_DRAG_ENABLED || e.button !== 0 || busy || selecting) return;
     const target = e.target as HTMLElement;
-    if (
-      target.closest(
-        ".task-check, .task-play, .task-toggle, .task-actions, .category-picker, .clock-estimate-picker, input, textarea",
-      )
-    ) {
-      return;
-    }
+    if (target.closest(ROW_CONTROLS)) return;
 
     const row = e.currentTarget;
     const width = row.getBoundingClientRect().width;
@@ -1022,16 +1099,79 @@ export function TasksView({
     window.addEventListener("pointercancel", onUp);
   }
 
+  function beginSelecting(seed: string[]) {
+    const ids = seed.filter((id) => selectableIds.includes(id));
+    setSelecting(true);
+    setPicked(ids);
+    pickAnchorRef.current = ids[ids.length - 1] ?? null;
+    setHoverTaskId(null);
+    hoverAnchor.current = null;
+  }
+
+  function endSelecting() {
+    setSelecting(false);
+    setPicked([]);
+    pickAnchorRef.current = null;
+  }
+
+  function togglePick(id: string) {
+    if (!selectableIds.includes(id)) return;
+    setPicked((prev) =>
+      prev.includes(id) ? prev.filter((other) => other !== id) : [...prev, id],
+    );
+    pickAnchorRef.current = id;
+  }
+
+  /** Shift-click: pick every row from the last one clicked down (or up) to this one. */
+  function pickRange(id: string) {
+    const to = selectableIds.indexOf(id);
+    if (to < 0) return;
+    const anchor = pickAnchorRef.current;
+    const from = anchor ? selectableIds.indexOf(anchor) : -1;
+    if (from < 0) {
+      togglePick(id);
+      return;
+    }
+    const range = selectableIds.slice(Math.min(from, to), Math.max(from, to) + 1);
+    setPicked((prev) => [...prev, ...range.filter((other) => !prev.includes(other))]);
+  }
+
+  function pickFromRow(id: string, range: boolean) {
+    if (range && !android) pickRange(id);
+    else togglePick(id);
+  }
+
+  /** ⌘/Ctrl- or Shift-click outside selection mode starts from the highlighted task. */
+  function selectWithModifier(id: string, range: boolean) {
+    const current =
+      selectedTaskId && selectedTaskId !== id && selectableIds.includes(selectedTaskId)
+        ? selectedTaskId
+        : null;
+    beginSelecting(current ? [current] : []);
+    pickFromRow(id, range);
+  }
+
+  function startPickedPomodoro() {
+    // Top to bottom as listed, so the pomodoro lists them in the same order.
+    const ids = selectableIds.filter((id) => pickedSet.has(id));
+    if (ids.length === 0) return;
+    endSelecting();
+    if (onStartPomodoroTasks) onStartPomodoroTasks(ids);
+    else onStartPomodoro(ids[0]);
+  }
+
   function onRowClick(
     e: ReactMouseEvent<HTMLLIElement>,
     task: Task,
   ) {
     const target = e.target as HTMLElement;
-    if (
-      target.closest(
-        ".task-check, .task-play, .task-toggle, .task-actions, .category-picker, .clock-estimate-picker, input, textarea",
-      )
-    ) {
+    if (target.closest(ROW_CONTROLS)) return;
+    if (selecting) {
+      pickFromRow(task.id, e.shiftKey);
+      return;
+    }
+    if (!android && (e.shiftKey || e[MULTI_SELECT_KEY])) {
+      selectWithModifier(task.id, e.shiftKey);
       return;
     }
     onSelectTask(task.id);
@@ -1106,7 +1246,8 @@ export function TasksView({
             <li className="task-drop-hint">{t("tasks.dropHere")}</li>
           ) : (
             items.map(({ task, depth, hasChildren }) => {
-              const selected = task.id === selectedTaskId;
+              const selected = !selecting && task.id === selectedTaskId;
+              const isPicked = selecting && pickedSet.has(task.id);
               const isDragging = drag?.taskId === task.id;
               const showBefore =
                 isGroupTarget &&
@@ -1118,6 +1259,7 @@ export function TasksView({
                 : null;
               const isSubtask = !!task.parent_id;
               const collapsed = collapsedIds.has(task.id);
+              const inPomodoro = pomodoroMark != null && pomodoroTaskIds.has(task.id);
               return (
                 <li
                   key={task.id}
@@ -1130,6 +1272,8 @@ export function TasksView({
                     showBefore ? " drop-before" : ""
                   }${showAfter ? " drop-after" : ""}${
                     isSubtask ? " is-child" : ""
+                  }${inPomodoro ? ` is-in-pomodoro pomodoro-${pomodoroMark}` : ""}${
+                    isPicked ? " is-picked" : ""
                   }`}
                   style={{ ["--task-depth" as string]: String(depth) }}
                   onPointerDown={(e) => armRowPointer(e, task)}
@@ -1155,13 +1299,7 @@ export function TasksView({
                   }
                   onDoubleClick={(e) => {
                     const target = e.target as HTMLElement;
-                    if (
-                      target.closest(
-                        ".task-check, .task-play, .task-toggle, .task-actions, .category-picker, .clock-estimate-picker, input, textarea",
-                      )
-                    ) {
-                      return;
-                    }
+                    if (target.closest(ROW_CONTROLS)) return;
                     setDetailTask(task);
                     if (android) setHoverTaskId(null);
                   }}
@@ -1188,7 +1326,7 @@ export function TasksView({
                   ) : (
                     <span className="task-toggle-spacer" aria-hidden />
                   )}
-                  {TASK_DRAG_ENABLED && (
+                  {TASK_DRAG_ENABLED && !selecting && (
                     <button
                       type="button"
                       className="drag-handle"
@@ -1203,30 +1341,78 @@ export function TasksView({
                       <GripIcon />
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className={`task-check${task.status === "done" ? " is-done" : ""}`}
-                    aria-label={
-                      task.status === "done" ? t("common.markTodo") : t("common.markDone")
-                    }
-                    onClick={() => toggleStatus(task)}
-                    disabled={busy}
-                  />
-                  <button
-                    type="button"
-                    className="task-play"
-                    title={t("common.startPomodoro")}
-                    aria-label={t("tasks.focusTask", { title: task.title })}
-                    disabled={busy}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onStartPomodoro(task.id);
-                    }}
-                  >
-                    <PlayIcon />
-                  </button>
+                  {selecting ? (
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={isPicked}
+                      className={`task-select${isPicked ? " is-checked" : ""}`}
+                      aria-label={t(isPicked ? "tasks.unpickTask" : "tasks.pickTask", {
+                        title: task.title,
+                      })}
+                      disabled={task.status === "done"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        pickFromRow(task.id, e.shiftKey);
+                      }}
+                    />
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className={`task-check${task.status === "done" ? " is-done" : ""}`}
+                        aria-label={
+                          task.status === "done" ? t("common.markTodo") : t("common.markDone")
+                        }
+                        onClick={() => toggleStatus(task)}
+                        disabled={busy}
+                      />
+                      {inPomodoro ? (
+                        <button
+                          type="button"
+                          className={`task-play is-active pomodoro-${pomodoroMark}`}
+                          title={t("tasks.openPomodoro")}
+                          aria-label={t("tasks.openPomodoroFor", { title: task.title })}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (onOpenPomodoro) onOpenPomodoro();
+                            else onStartPomodoro(task.id);
+                          }}
+                        >
+                          <span className="task-play-pulse" aria-hidden />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="task-play"
+                          title={
+                            focusLive ? t("tasks.joinPomodoro") : t("common.startPomodoro")
+                          }
+                          aria-label={t("tasks.focusTask", { title: task.title })}
+                          disabled={busy}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onStartPomodoro(task.id);
+                          }}
+                        >
+                          <PlayIcon />
+                        </button>
+                      )}
+                    </>
+                  )}
                   <div className="task-main">
                     <span className="task-title-btn">{task.title}</span>
+                    {inPomodoro && (
+                      <span className={`task-pomodoro-badge pomodoro-${pomodoroMark}`}>
+                        {t(
+                          pomodoroMark === "focus"
+                            ? "tasks.inPomodoroFocus"
+                            : pomodoroMark === "break"
+                              ? "tasks.inPomodoroBreak"
+                              : "tasks.inPomodoroPaused",
+                        )}
+                      </span>
+                    )}
                     {mode === "templates" && (() => {
                       const rule = parseTaskRecurrence(task.recurrence);
                       if (!rule) return null;
@@ -1303,18 +1489,24 @@ export function TasksView({
   return (
     <div className="view tasks-view">
       {mode === "templates" ? (
-        <header className="view-header">
-          <h1>{t("nav.templates")}</h1>
-          <p>{t("tasks.templatesHint")}</p>
+        <header className="view-header tasks-header-row">
+          <div className="tasks-header-text">
+            <h1>{t("nav.templates")}</h1>
+            <p>{t("tasks.templatesHint")}</p>
+          </div>
+          {tabs}
         </header>
       ) : (
       <header className="view-header tasks-day-header">
-        <div className="tasks-day-title">
-          <h1>{dayHeader.date}</h1>
-          <p className="tasks-day-meta">
-            {dayHeader.weekday}
-            {dayHeader.lunar ? ` · ${dayHeader.lunar}` : ""}
-          </p>
+        <div className="tasks-header-row">
+          <div className="tasks-day-title">
+            <h1>{dayHeader.date}</h1>
+            <p className="tasks-day-meta">
+              {dayHeader.weekday}
+              {dayHeader.lunar ? ` · ${dayHeader.lunar}` : ""}
+            </p>
+          </div>
+          {tabs}
         </div>
         <ul className="tasks-day-stats" aria-label={t("tasks.todayStats")}>
           <li>
@@ -1418,6 +1610,24 @@ export function TasksView({
       <div className="task-tree-actions">
         <button
           type="button"
+          className={`secondary-btn task-select-toggle${selecting ? " is-active" : ""}`}
+          aria-pressed={selecting}
+          title={
+            selecting
+              ? t("tasks.exitSelect")
+              : android
+                ? t("tasks.selectManyTitle")
+                : t("tasks.selectManyTitleKeys", {
+                    key: MULTI_SELECT_KEY === "metaKey" ? "⌘" : "Ctrl",
+                  })
+          }
+          onClick={() => (selecting ? endSelecting() : beginSelecting([]))}
+        >
+          <SelectManyIcon />
+          <span>{t("tasks.selectMany")}</span>
+        </button>
+        <button
+          type="button"
           className="secondary-btn task-tree-btn"
           onClick={expandAllSubtasks}
           title={t("tasks.expandAll")}
@@ -1457,7 +1667,11 @@ export function TasksView({
 
       {error && <p className="error-banner">{error}</p>}
 
-      <div className={`priority-boards${drag ? " is-dragging" : ""}`}>
+      <div
+        className={`priority-boards${drag ? " is-dragging" : ""}${
+          selecting ? " is-selecting" : ""
+        }`}
+      >
         {PRIORITY_GROUPS.map((g) =>
           renderGroup(
             g.id,
@@ -1470,6 +1684,42 @@ export function TasksView({
           ),
         )}
       </div>
+
+      {selecting && (
+        <div
+          ref={selectBarRef}
+          className="task-select-bar"
+          role="toolbar"
+          aria-label={t("tasks.selectBar")}
+        >
+          <span className="task-select-count" aria-live="polite">
+            {picked.length > 0
+              ? t("tasks.selectedCount", { count: picked.length })
+              : t("tasks.selectNone")}
+          </span>
+          <div className="task-select-actions">
+            <button type="button" className="secondary-btn" onClick={endSelecting}>
+              {t("common.cancel")}
+            </button>
+            <button
+              type="button"
+              className="primary-btn task-select-start"
+              disabled={picked.length === 0}
+              title={
+                focusLive
+                  ? t("tasks.joinPomodoroManyTitle")
+                  : t("tasks.startPomodoroManyTitle")
+              }
+              onClick={startPickedPomodoro}
+            >
+              <PlayIcon />
+              <span>
+                {focusLive ? t("tasks.joinPomodoroMany") : t("tasks.startPomodoroMany")}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {hoverTask && !drag && (
         <TaskHoverCard
@@ -1563,6 +1813,15 @@ export function TasksView({
             setDetailTask(rowMenu.task);
             setRowMenu(null);
           }}
+          onSelectMany={
+            !selecting && rowMenu.task.status !== "done"
+              ? () => {
+                  const id = rowMenu.task.id;
+                  setRowMenu(null);
+                  beginSelecting([id]);
+                }
+              : undefined
+          }
           onOpenTemplate={
             onOpenTemplate &&
             rowMenu.task.recurrence_source_id &&

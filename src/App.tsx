@@ -3,7 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { LocaleProvider, publishSystemSettings, useI18n } from "./components/LocaleProvider";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Sidebar } from "./components/Sidebar";
-import { TasksSubNav } from "./components/TasksSubNav";
+import { TasksTabs } from "./components/TasksTabs";
 import {
   DEFAULT_POMODORO_SETTINGS,
   DEFAULT_SYSTEM_SETTINGS,
@@ -27,13 +27,13 @@ import { ANDROID_BACK_EVENT, dismissTopAndroidPopup, useDismissOnAndroidBack } f
 import { cancelActiveSync, configureDataSync, runSyncCycle } from "./lib/dataSync";
 import { notifyLocalTodayRefresh } from "./lib/useLocalToday";
 import { isAndroidDevice, useNarrowViewport } from "./lib/viewport";
-import { formatTaskLineage, taskById } from "./lib/taskTree";
+import { formatTaskLineage, inTaskListOrder, taskById, taskListRank } from "./lib/taskTree";
 import type { TasksSubPage } from "./lib/tasksNav";
 import { CompletedTasksView } from "./views/CompletedTasksView";
 import { CalendarView } from "./views/CalendarView";
 import { CheckinView } from "./views/CheckinView";
 import { GanttView } from "./views/GanttView";
-import { PomodoroView } from "./views/PomodoroView";
+import { PomodoroView, type PomodoroPlayRequest } from "./views/PomodoroView";
 import { CategoryFilter, TasksView } from "./views/TasksView";
 import { UpcomingTasksView } from "./views/UpcomingTasksView";
 import { TrayCalendar } from "./views/TrayCalendar";
@@ -105,16 +105,14 @@ function MainApp() {
   const [mountedTaskPages, setMountedTaskPages] = useState<
     ReadonlySet<TasksSubPage>
   >(() => new Set<TasksSubPage>());
-  const [subNavOpen, setSubNavOpen] = useState<Partial<Record<ViewId, boolean>>>(
-    {},
-  );
   const [tasks, setTasks] = useState<Task[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [pomodoroTaskId, setPomodoroTaskId] = useState<string | null>(null);
+  /** Tasks in the pomodoro, in the order they joined. */
+  const [pomodoroTaskIds, setPomodoroTaskIds] = useState<string[]>([]);
   const [pomodoroTiming, setPomodoroTiming] = useState(false);
   const [pomodoroTick, setPomodoroTick] = useState<PomodoroTick | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [pomodoroPlayToken, setPomodoroPlayToken] = useState(0);
+  const [pomodoroPlay, setPomodoroPlay] = useState<PomodoroPlayRequest | null>(null);
   const [pomodoroFullscreen, setPomodoroFullscreen] = useState(false);
   const pomodoroFullscreenRef = useRef(pomodoroFullscreen);
   pomodoroFullscreenRef.current = pomodoroFullscreen;
@@ -331,16 +329,45 @@ function MainApp() {
     [tasks, selectedTaskId],
   );
 
-  const pomodoroTask = useMemo(() => {
-    const task = tasks.find((t) => t.id === pomodoroTaskId) ?? null;
-    if (!task || isTaskDeleted(task)) return null;
-    return task;
-  }, [tasks, pomodoroTaskId]);
   const tasksById = useMemo(() => taskById(tasks), [tasks]);
+  const tasksRank = useMemo(() => taskListRank(tasks), [tasks]);
+  /** Tasks in the pomodoro, in the same order as the task list. */
+  const pomodoroTasks = useMemo(
+    () =>
+      inTaskListOrder(
+        pomodoroTaskIds
+          .map((id) => tasksById.get(id))
+          .filter((task): task is Task => task != null && !isTaskDeleted(task)),
+        tasksRank,
+      ),
+    [pomodoroTaskIds, tasksById, tasksRank],
+  );
+  const pomodoroTitle = useMemo(() => {
+    const [first] = pomodoroTasks;
+    if (!first) return null;
+    const title = formatTaskLineage(first, tasksById);
+    return pomodoroTasks.length > 1
+      ? t("pomodoro.manyTasksTitle", {
+          title,
+          count: pomodoroTasks.length,
+          more: pomodoroTasks.length - 1,
+        })
+      : title;
+  }, [pomodoroTasks, tasksById, t]);
+  /**
+   * The sidebar's current task: what the pomodoro is focusing on. While the
+   * timer is idle and has no tasks, that is the selected task it would start.
+   */
   const currentTaskTitle = useMemo(() => {
-    const task = pomodoroTask ?? selectedTask;
-    return task ? formatTaskLineage(task, tasksById) : null;
-  }, [pomodoroTask, selectedTask, tasksById]);
+    if (pomodoroTitle) return pomodoroTitle;
+    if (pomodoroTiming) return t("nav.noFocusTask");
+    return selectedTask ? formatTaskLineage(selectedTask, tasksById) : null;
+  }, [pomodoroTitle, pomodoroTiming, selectedTask, tasksById, t]);
+  /** Tasks the task list marks as being in the pomodoro, while it runs or is paused. */
+  const pomodoroFocusIds = useMemo(
+    () => new Set(pomodoroTiming ? pomodoroTasks.map((task) => task.id) : []),
+    [pomodoroTasks, pomodoroTiming],
+  );
 
   const narrow = useNarrowViewport();
   const androidNarrow = narrow && isAndroidDevice();
@@ -352,8 +379,6 @@ function MainApp() {
       .filter((item) => item.id !== "statistics")
       .map((item) => item.id === "gantt" ? { ...item, id: "statistics" as ViewId, label: "统计" } : item);
   }, [androidNarrow]);
-  const showTasksSubNav =
-    activeView === "tasks" && (narrow || !!subNavOpen.tasks);
   const sidebarCollapsed = !narrow && !sidebarOpen;
 
   const pomodoroTickRef = useRef(pomodoroTick);
@@ -364,10 +389,7 @@ function MainApp() {
     setPomodoroTiming(tick.status !== "idle");
   }, []);
 
-  const focusingTitle =
-    pomodoroTiming && pomodoroTask
-      ? formatTaskLineage(pomodoroTask, tasksById)
-      : null;
+  const focusingTitle = pomodoroTiming ? pomodoroTitle : null;
 
   useEffect(() => {
     void syncPomodoroPresence(pomodoroTick, locale, pomodoroSettings, focusingTitle);
@@ -387,13 +409,14 @@ function MainApp() {
     };
   }, [locale]);
 
+  /**
+   * Selecting a task never changes what the pomodoro focuses on. Tasks join
+   * it only when a focus is started for them: ▶, starting several picked
+   * tasks, or Start on the pomodoro page (which offers the selected task
+   * while the timer is idle and empty).
+   */
   function handleSelectTask(id: string | null) {
     setSelectedTaskId(id);
-    const boundStillExists =
-      pomodoroTaskId != null && tasks.some((t) => t.id === pomodoroTaskId);
-    if (!pomodoroTiming || !boundStillExists) {
-      setPomodoroTaskId(id);
-    }
   }
 
   function rememberView(id: ViewId) {
@@ -406,11 +429,24 @@ function MainApp() {
     );
   }
 
-  function startPomodoroForTask(taskId: string) {
-    setSelectedTaskId(taskId);
-    setPomodoroTaskId(taskId);
+  /**
+   * ▶ on a task, or several tasks picked together: they join the focus under
+   * way, or a new focus starts for them.
+   */
+  function startPomodoroForTasks(taskIds: string[]) {
+    const [first] = taskIds;
+    if (!first) return;
+    setSelectedTaskId(first);
     setActiveView("pomodoro");
-    setPomodoroPlayToken((n) => n + 1);
+    setPomodoroPlay((prev) => ({ token: (prev?.token ?? 0) + 1, taskIds }));
+  }
+
+  function startPomodoroForTask(taskId: string) {
+    startPomodoroForTasks([taskId]);
+  }
+
+  function openPomodoro() {
+    setActiveView("pomodoro");
   }
 
   function handleNavigate(id: ViewId) {
@@ -435,14 +471,6 @@ function MainApp() {
     rememberTaskPage("templates");
     setSelectedTaskId(templateId);
     setTemplateFocusId(templateId);
-  }
-
-  function handleToggleSubNav(id: ViewId) {
-    const willOpen = !subNavOpen[id];
-    setSubNavOpen((prev) => ({ ...prev, [id]: willOpen }));
-    if (willOpen && activeView !== id) {
-      handleNavigate(id);
-    }
   }
 
   function handleSystemSettingsChange(next: SystemSettings) {
@@ -523,12 +551,15 @@ function MainApp() {
 
   const immersivePomodoro =
     activeView === "pomodoro" && pomodoroFullscreen;
+  const tasksTabs = (
+    <TasksTabs activePage={tasksSubPage} onNavigate={handleTasksSubPage} />
+  );
 
   return (
     <div
-      className={`shell${showTasksSubNav ? "" : " no-subnav"}${
-        sidebarCollapsed ? " sidebar-collapsed" : ""
-      }${immersivePomodoro ? " is-pomodoro-fullscreen" : ""}`}
+      className={`shell${sidebarCollapsed ? " sidebar-collapsed" : ""}${
+        immersivePomodoro ? " is-pomodoro-fullscreen" : ""
+      }`}
     >
       {!immersivePomodoro && (
         <Sidebar
@@ -536,8 +567,6 @@ function MainApp() {
           activeView={activeView}
           onNavigate={handleNavigate}
           selectedTaskTitle={currentTaskTitle}
-          subNavOpen={subNavOpen}
-          onToggleSubNav={handleToggleSubNav}
           onOpenSettings={() => setSettingsOpen(true)}
           onRequestCancelSync={() => setCancelSyncOpen(true)}
           onToggleSidebar={handleToggleSidebar}
@@ -545,22 +574,21 @@ function MainApp() {
           pomodoroTick={pomodoroTick}
         />
       )}
-      {showTasksSubNav && !immersivePomodoro && (
-        <TasksSubNav
-          activePage={tasksSubPage}
-          onNavigate={handleTasksSubPage}
-        />
-      )}
       <main className={`main${immersivePomodoro ? " is-immersive" : ""}`}>
         {loadError && <p className="error-banner">{loadError}</p>}
         {mountedTaskPages.has("active") && (
           <ViewSlot active={activeView === "tasks" && tasksSubPage === "active"}>
             <TasksView
+              tabs={tasksTabs}
               tasks={tasks}
               selectedTaskId={selectedTaskId}
               onSelectTask={handleSelectTask}
               onTasksChange={setTasks}
               onStartPomodoro={startPomodoroForTask}
+              onStartPomodoroTasks={startPomodoroForTasks}
+              pomodoroTaskIds={pomodoroFocusIds}
+              pomodoroTick={pomodoroTick}
+              onOpenPomodoro={openPomodoro}
               onOpenTemplate={openRecurrenceTemplate}
               categoryFilter={tasksCategoryFilter}
               onCategoryFilterChange={setTasksCategoryFilter}
@@ -574,6 +602,7 @@ function MainApp() {
             active={activeView === "tasks" && tasksSubPage === "upcoming"}
           >
             <UpcomingTasksView
+              tabs={tasksTabs}
               tasks={tasks}
               onTasksChange={setTasks}
               onOpenTemplate={openRecurrenceTemplate}
@@ -589,6 +618,7 @@ function MainApp() {
             active={activeView === "tasks" && tasksSubPage === "completed"}
           >
             <CompletedTasksView
+              tabs={tasksTabs}
               tasks={tasks}
               onTasksChange={setTasks}
               onOpenTemplate={openRecurrenceTemplate}
@@ -605,6 +635,7 @@ function MainApp() {
           >
             <CompletedTasksView
               list="deleted"
+              tabs={tasksTabs}
               tasks={tasks}
               onTasksChange={setTasks}
               onOpenTemplate={openRecurrenceTemplate}
@@ -621,11 +652,16 @@ function MainApp() {
           >
             <TasksView
               mode="templates"
+              tabs={tasksTabs}
               tasks={tasks}
               selectedTaskId={selectedTaskId}
               onSelectTask={handleSelectTask}
               onTasksChange={setTasks}
               onStartPomodoro={startPomodoroForTask}
+              onStartPomodoroTasks={startPomodoroForTasks}
+              pomodoroTaskIds={pomodoroFocusIds}
+              pomodoroTick={pomodoroTick}
+              onOpenPomodoro={openPomodoro}
               focusTaskId={templateFocusId}
               categoryFilter={templatesCategoryFilter}
               onCategoryFilterChange={setTemplatesCategoryFilter}
@@ -738,9 +774,11 @@ function MainApp() {
         >
           <PomodoroView
             tasks={tasks}
-            selectedTask={pomodoroTask}
+            focusTaskIds={pomodoroTaskIds}
+            onFocusTaskIdsChange={setPomodoroTaskIds}
+            candidateTaskId={selectedTaskId}
             settings={pomodoroSettings}
-            playToken={pomodoroPlayToken}
+            playRequest={pomodoroPlay}
             fullscreen={pomodoroFullscreen}
             onToggleFullscreen={() =>
               setPomodoroFullscreen((v) => !v)
