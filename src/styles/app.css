@@ -3552,6 +3552,55 @@ html.is-android .task-hover-card.is-pinned {
   white-space: nowrap;
 }
 
+/* The label of several tasks folds their list into one line, so the timer keeps its place. */
+.pomodoro-task-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  margin: -0.15rem 0;
+  padding: 0.15rem 0.35rem 0.15rem 0.6rem;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-subtle);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.pomodoro-task-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-muted);
+}
+
+.pomodoro-task-toggle .chip-label {
+  color: inherit;
+}
+
+.pomodoro-task-toggle .icon {
+  width: 0.9rem;
+  height: 0.9rem;
+  transition: transform 0.18s var(--ease);
+}
+
+.pomodoro-task-toggle.is-collapsed .icon {
+  transform: rotate(-90deg);
+}
+
+.pomodoro-task-list[hidden] {
+  display: none;
+}
+
+.pomodoro-task-summary {
+  max-width: 100%;
+  margin: 0;
+  overflow: hidden;
+  font-size: 0.98rem;
+  font-weight: 500;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .pomodoro-task-empty {
   max-width: 26rem;
   margin: 0.15rem 0 0;

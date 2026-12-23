@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   countFocusSessionsTotalSince,
@@ -14,7 +14,7 @@ import {
   updateTask,
 } from "../lib/api";
 import { FullscreenIcon } from "../components/FullscreenIcon";
-import { StopIcon } from "../components/Icons";
+import { ChevronDownIcon, StopIcon } from "../components/Icons";
 import { useI18n } from "../components/LocaleProvider";
 import { playPomodoroEndChime } from "../lib/pomodoroChime";
 import { vibratePomodoroEnd } from "../lib/pomodoroVibrate";
@@ -120,6 +120,13 @@ export function PomodoroView({
   const [todayTotal, setTodayTotal] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  /**
+   * Whether several tasks show as a full list. They start folded into one line
+   * so a long list does not push the timer down; the choice lasts while the app
+   * stays open.
+   */
+  const [taskListOpen, setTaskListOpen] = useState(false);
+  const taskListId = useId();
 
   const phaseRef = useRef(phase);
   const statusRef = useRef(status);
@@ -750,6 +757,7 @@ export function PomodoroView({
   const hasTasks = focusTasks.length > 0;
   const timing = status !== "idle";
   const many = focusTasks.length > 1;
+  const listFolded = many && !taskListOpen;
   const candidateTitle = candidate ? formatTaskLineage(candidate, taskByIdMap) : "";
 
   return (
@@ -779,13 +787,25 @@ export function PomodoroView({
       ) : (
         <div className="pomodoro-panel">
           <div className="pomodoro-task">
-            <span className="chip-label">
-              {many
-                ? t("pomodoro.focusingOnMany", { count: focusTasks.length })
-                : candidate
-                  ? t("pomodoro.candidateLabel")
-                  : t("pomodoro.focusingOn")}
-            </span>
+            {many ? (
+              <button
+                type="button"
+                className={`pomodoro-task-toggle${listFolded ? " is-collapsed" : ""}`}
+                aria-expanded={!listFolded}
+                aria-controls={taskListId}
+                title={listFolded ? t("pomodoro.expandTasks") : t("pomodoro.collapseTasks")}
+                onClick={() => setTaskListOpen((open) => !open)}
+              >
+                <span className="chip-label">
+                  {t("pomodoro.focusingOnMany", { count: focusTasks.length })}
+                </span>
+                <ChevronDownIcon />
+              </button>
+            ) : (
+              <span className="chip-label">
+                {candidate ? t("pomodoro.candidateLabel") : t("pomodoro.focusingOn")}
+              </span>
+            )}
             {candidate ? (
               <>
                 <ul className="pomodoro-task-list">
@@ -808,49 +828,65 @@ export function PomodoroView({
                 <p className="pomodoro-task-candidate-hint">{t("pomodoro.candidateHint")}</p>
               </>
             ) : hasTasks ? (
-              <ul className={`pomodoro-task-list${many ? " is-multi" : ""}`}>
-                {focusTasks.map((task) => {
-                  const title = formatTaskLineage(task, taskByIdMap);
-                  const done = task.status === "done";
-                  const todayCount = todayByTask.get(task.id) ?? 0;
-                  return (
-                    <li key={task.id} className="pomodoro-task-item">
-                      <button
-                        type="button"
-                        className={`task-check${done ? " is-done" : ""}`}
-                        aria-label={done ? t("common.markTodo") : t("common.markDone")}
-                        title={done ? t("common.markTodo") : t("common.markDone")}
-                        disabled={togglingId != null}
-                        onClick={() => void toggleTask(task)}
-                      />
-                      <strong className="pomodoro-task-title" title={title}>
-                        {title}
-                      </strong>
-                      <span
-                        className="pomodoro-task-today"
-                        title={t("pomodoro.taskTodayTitle", {
-                          count: formatPomodoroAmount(todayCount),
-                        })}
-                      >
-                        {t("pomodoro.taskToday", { count: formatPomodoroAmount(todayCount) })}
-                      </span>
-                      <button
-                        type="button"
-                        className="pomodoro-task-stop"
-                        title={timing ? t("pomodoro.stopTask") : t("pomodoro.removeTask")}
-                        aria-label={
-                          timing
-                            ? t("pomodoro.stopTaskNamed", { title: task.title })
-                            : t("pomodoro.removeTaskNamed", { title: task.title })
-                        }
-                        onClick={() => stopTask(task.id)}
-                      >
-                        <StopIcon />
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
+              <>
+                {listFolded && (
+                  <p
+                    className="pomodoro-task-summary"
+                    title={focusTasks
+                      .map((task) => formatTaskLineage(task, taskByIdMap))
+                      .join("\n")}
+                  >
+                    {focusTasks.map((task) => task.title).join(t("pomodoro.tasksSeparator"))}
+                  </p>
+                )}
+                <ul
+                  id={taskListId}
+                  className={`pomodoro-task-list${many ? " is-multi" : ""}`}
+                  hidden={listFolded}
+                >
+                  {focusTasks.map((task) => {
+                    const title = formatTaskLineage(task, taskByIdMap);
+                    const done = task.status === "done";
+                    const todayCount = todayByTask.get(task.id) ?? 0;
+                    return (
+                      <li key={task.id} className="pomodoro-task-item">
+                        <button
+                          type="button"
+                          className={`task-check${done ? " is-done" : ""}`}
+                          aria-label={done ? t("common.markTodo") : t("common.markDone")}
+                          title={done ? t("common.markTodo") : t("common.markDone")}
+                          disabled={togglingId != null}
+                          onClick={() => void toggleTask(task)}
+                        />
+                        <strong className="pomodoro-task-title" title={title}>
+                          {title}
+                        </strong>
+                        <span
+                          className="pomodoro-task-today"
+                          title={t("pomodoro.taskTodayTitle", {
+                            count: formatPomodoroAmount(todayCount),
+                          })}
+                        >
+                          {t("pomodoro.taskToday", { count: formatPomodoroAmount(todayCount) })}
+                        </span>
+                        <button
+                          type="button"
+                          className="pomodoro-task-stop"
+                          title={timing ? t("pomodoro.stopTask") : t("pomodoro.removeTask")}
+                          aria-label={
+                            timing
+                              ? t("pomodoro.stopTaskNamed", { title: task.title })
+                              : t("pomodoro.removeTaskNamed", { title: task.title })
+                          }
+                          onClick={() => stopTask(task.id)}
+                        >
+                          <StopIcon />
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
             ) : (
               <p className="pomodoro-task-empty">
                 {status === "paused" && phase === "focus"
